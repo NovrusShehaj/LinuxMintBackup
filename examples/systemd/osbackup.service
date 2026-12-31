@@ -1,0 +1,33 @@
+[Unit]
+Description=OperatingSystemBackup incremental file backup
+Documentation=https://github.com/NovrusShehaj/LinuxMintBackup
+# User sessions often lack network-online.target. Uncomment for S3/cloud:
+# After=network-online.target
+# Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Backups of a full home directory can run much longer than the 90s oneshot default.
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle
+WorkingDirectory=%h
+
+# systemd user PATH does not include pip --user (~/.local/bin) by default.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+
+# --config is a parent argparse flag and must come before the backup subcommand.
+# --yes skips the TTY confirmation prompt (there is no TTY here anyway).
+# Adjust ExecStart if osbackup is not in ~/.local/bin:
+#   /usr/bin/osbackup
+#   %h/venvs/osbackup/bin/osbackup
+ExecStart=%h/.local/bin/osbackup --config %E/operatingsystembackup/config.json backup --yes
+
+# CLI logs go to stderr; systemd captures them in the user journal.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=osbackup
+
+[Install]
+WantedBy=default.target

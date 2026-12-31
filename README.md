@@ -138,6 +138,19 @@ If `~/backup/config.json` or `./config.json` exists, it is loaded with a warning
 
 See `config.example.json`. Do not put AWS secret keys in JSON; those keys are rejected on load.
 
+## Scheduling (systemd user timer)
+
+Example **user** units in [`examples/systemd/`](examples/systemd/) run the CLI with an explicit config path and log to the journal. They are not a package installer.
+
+```bash
+# --config is a parent flag and must come before the backup subcommand
+osbackup --config ~/.config/operatingsystembackup/config.json backup --yes
+```
+
+Copy `osbackup.service` and `osbackup.timer` to `~/.config/systemd/user/`, adjust `ExecStart` if `osbackup` is not `~/.local/bin/osbackup`, then `systemctl --user enable --now osbackup.timer`. Enable lingering (`loginctl enable-linger "$USER"`) if the timer should fire while you are logged out. Full steps: [`examples/systemd/README.md`](examples/systemd/README.md).
+
+`osbackup backup --config …` is rejected by argparse; put `--config` before `backup`.
+
 ## Detection and overrides
 
 `osbackup detect` reads `platform.system()` and Linux `/etc/os-release`. Flags `--platform` / `--family` / `--distro` always win over detection. Config `default_family` / `default_distro` apply only when detection fails.
@@ -186,7 +199,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 ## Current limitations
 
 - No Google Drive, OneDrive, or Dropbox
-- No systemd unit installer
+- No systemd unit installer (example user units: [`examples/systemd/`](examples/systemd/))
 - No backup encryption
 - No full-disk image
 - Windows incremental without rsync is copy + hardlink
@@ -206,13 +219,14 @@ LinuxMintBackup/                          # clone directory name may stay
 ├── pyproject.toml
 ├── config.example.json
 ├── backup.py                             # deprecated shim
+├── examples/systemd/                     # user service + timer (not an installer)
 ├── src/operatingsystembackup/
 └── tests/
 ```
 
 ## Roadmap
 
-More cloud providers, AUR helpers, and an example systemd unit are later work — they are not in this release.
+More cloud providers and AUR helpers are later work. Example systemd user units are in [`examples/systemd/`](examples/systemd/); there is still no installer.
 
 ## Author
 
