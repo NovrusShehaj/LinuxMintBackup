@@ -132,7 +132,10 @@ class ZipHomeDestination:
             return found
         known: set[str] = set()
         for archive in sorted(self.directory.glob("*.zip")):
-            if archive.is_symlink() or not archive.is_file():
+            if archive.is_symlink():
+                log.warning("ignoring symlinked ZIP %s: archives must be regular files", archive)
+                continue
+            if not archive.is_file():
                 continue
             try:
                 manifest = read_zip_manifest(archive)
@@ -232,7 +235,7 @@ def read_zip_manifest(archive: Path) -> Manifest:
             ):
                 raise IncompatibleManifestError(f"{archive} is missing its expected file inventory")
             return manifest
-    except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as exc:
+    except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, zlib.error) as exc:
         raise ArchiveError(f"unreadable zip {archive}: {exc}") from exc
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise IncompatibleManifestError(f"invalid embedded ZIP metadata in {archive}: {exc}") from exc

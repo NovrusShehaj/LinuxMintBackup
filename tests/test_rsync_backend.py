@@ -51,8 +51,7 @@ def test_includes_link_dest_with_parent(tmp_path):
     cmd = build_command(
         tmp_path / "source", tmp_path / "dest", [], link_dest=parent, caps=_gnu_caps()
     )
-    assert "--link-dest" in cmd
-    assert str(parent.resolve()) in cmd
+    assert cmd[cmd.index("--link-dest") + 1] == str(parent.resolve())
 
 
 def test_dry_run_flag(tmp_path):

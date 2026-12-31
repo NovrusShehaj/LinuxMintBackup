@@ -182,3 +182,74 @@ def test_published_zip_is_recoverable_if_sidecar_write_is_interrupted(
         "first.txt": "base",
         "next.txt": "delta",
     }
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "missing"])
+def test_broken_middle_archive_forces_a_restorable_full_backup(
+    tmp_path, force_copy, damage
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    directory = tmp_path / "archives"
+    request = _zip_request(source, directory)
+    results = []
+    for index in range(3):
+        (source / f"file{index}.txt").write_text(f"content {index}", encoding="utf-8")
+        results.append(run_backup(request, {}, adapter=MacOSAdapter()))
+    assert [result.kind for result in results] == ["full", "incremental", "incremental"]
+
+    # The newest archive is intact, but it needs the damaged one in the middle.
+    middle = Path(results[1].destination)
+    if damage == "corrupt":
+        middle.write_bytes(b"damaged archive")
+    else:
+        middle.unlink()
+
+    (source / "file3.txt").write_text("content 3", encoding="utf-8")
+    recovered = run_backup(request, {}, adapter=MacOSAdapter())
+    assert recovered.kind == "full"
+    assert recovered.parent_id is None
+    dest = ZipHomeDestination(directory, sources=[source])
+    assert _restore_texts(dest, recovered.backup_id, tmp_path / "restored") == {
+        f"file{index}.txt": f"content {index}" for index in range(4)
+    }
+
+
+def test_truncated_zip_member_does_not_stop_the_next_backup(
+    tmp_path, force_copy, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file.txt").write_text("content", encoding="utf-8")
+    directory = tmp_path / "archives"
+    request = _zip_request(source, directory)
+    run_backup(request, {}, adapter=MacOSAdapter())
+
+    # zipfile raises EOFError when a damaged header points past the file end.
+    def truncated(*args, **kwargs):
+        raise EOFError
+
+    dest = ZipHomeDestination(directory, sources=[source])
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.ZipFile, "read", truncated)
+        assert dest.list_history() == []
+        assert run_backup(request, {}, adapter=MacOSAdapter()).kind == "full"
+
+
+def test_symlinked_archive_is_skipped_with_a_warning(tmp_path, force_copy, caplog):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file.txt").write_text("content", encoding="utf-8")
+    directory = tmp_path / "archives"
+    first = run_backup(_zip_request(source, directory), {}, adapter=MacOSAdapter())
+    archive = Path(first.destination)
+    moved = tmp_path / "moved.zip"
+    archive.rename(moved)
+    try:
+        archive.symlink_to(moved)
+    except OSError:
+        pytest.skip("symlinks are not available")
+
+    with caplog.at_level("WARNING", logger="operatingsystembackup"):
+        assert ZipHomeDestination(directory, sources=[source]).list_history() == []
+    assert "ignoring symlinked ZIP" in caplog.text

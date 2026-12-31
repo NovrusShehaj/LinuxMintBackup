@@ -108,7 +108,7 @@ If stdin is a TTY and no local destination is configured, `osbackup backup` swit
 
 A destination inside a source is refused (`DestinationLoopError`).
 
-**ZIP home** writes `~/osbackup-archives/` (mode `0700` on POSIX) unless `archive.zip_dir` / `--zip-dir` is set. Names look like `osbackup-macos-macos-20260914T160000-ab12cd34.zip`. Files are written as `*.zip.partial` then renamed. Incremental zips contain added/changed files only; deletions are recorded in the manifest. A sidecar `*.manifest.json` sits next to the zip for inspection. History, parent selection and restore use the published ZIP's embedded `OSBACKUP/manifest.json` and file inventory, not stale sidecar metadata.
+**ZIP home** writes `~/osbackup-archives/` (mode `0700` on POSIX) unless `archive.zip_dir` / `--zip-dir` is set. Names look like `osbackup-macos-macos-20260914T160000-ab12cd34.zip`. Files are written as `*.zip.partial` then renamed. Incremental zips contain added/changed files only; deletions are recorded in the manifest. A sidecar `*.manifest.json` sits next to the zip for inspection. History, parent selection and restore use the published ZIP's embedded `OSBACKUP/manifest.json` and file inventory, not stale sidecar metadata. Archives must be regular files: a symlinked ZIP is skipped with a warning.
 
 **Cloud** is S3-compatible only in v1 (AWS S3, MinIO, Backblaze B2’s S3 API, and similar). Install `operatingsystembackup[s3]`. Credentials come from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`) or the shared AWS credentials file — never from committed JSON. Object layout: `s3://bucket/<prefix>/osbackup/<backup_id>/` with pack zip, `files.jsonl`, and `manifest.json` uploaded last.
 
