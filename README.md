@@ -108,7 +108,7 @@ If stdin is a TTY and no local destination is configured, `osbackup backup` swit
 
 A destination inside a source is refused (`DestinationLoopError`).
 
-**ZIP home** writes `~/osbackup-archives/` (mode `0700` on POSIX) unless `archive.zip_dir` / `--zip-dir` is set. Names look like `osbackup-macos-macos-20260914T160000-ab12cd34.zip`. Files are written as `*.zip.partial` then renamed. Incremental zips contain added/changed files only; deletions are recorded in the manifest. A sidecar `*.manifest.json` sits next to the zip; `OSBACKUP/manifest.json` is also stored inside.
+**ZIP home** writes `~/osbackup-archives/` (mode `0700` on POSIX) unless `archive.zip_dir` / `--zip-dir` is set. Names look like `osbackup-macos-macos-20260914T160000-ab12cd34.zip`. Files are written as `*.zip.partial` then renamed. Incremental zips contain added/changed files only; deletions are recorded in the manifest. A sidecar `*.manifest.json` sits next to the zip for inspection. History, parent selection and restore use the published ZIP's embedded `OSBACKUP/manifest.json` and file inventory, not stale sidecar metadata.
 
 **Cloud** is S3-compatible only in v1 (AWS S3, MinIO, Backblaze B2’s S3 API, and similar). Install `operatingsystembackup[s3]`. Credentials come from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`) or the shared AWS credentials file — never from committed JSON. Object layout: `s3://bucket/<prefix>/osbackup/<backup_id>/` with pack zip, `files.jsonl`, and `manifest.json` uploaded last.
 
@@ -122,7 +122,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted. Full backups list every file (via `files.jsonl`).
 - Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed.
 
-Interrupted runs leave `partial-*` directories or `*.zip.partial` files. History lists only `state=complete`. The next run will not use a partial as a parent.
+Interrupted runs can leave `partial-*` directories or `*.zip.partial` files. The next run will not use a partial as a parent, and an existing complete backup remains available. For ZIP backups, a leftover sidecar without a readable published archive is ignored. If interruption occurs after a ZIP is published but before its sidecars are written, the valid embedded manifest still makes the archive discoverable. If a needed parent ZIP is missing or invalid, the next run falls back to a full backup. This metadata recovery is not an exhaustive content-integrity check of every archived file.
 
 ## Configuration
 
