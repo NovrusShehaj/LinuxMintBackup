@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import zipfile
+import zlib
 from pathlib import Path
 
 from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
@@ -122,30 +123,28 @@ class ZipHomeDestination:
                 pass
 
     def list_history(self) -> list[ManifestSummary]:
+        # Only published archives with readable, complete embedded manifests
+        # are eligible parents. Sidecars can survive a deleted/corrupt ZIP or
+        # be absent after interruption between the archive and sidecar writes;
+        # neither situation should create a phantom or missing backup.
         found: list[ManifestSummary] = []
         if not self.directory.is_dir():
             return found
-        for sidecar in sorted(self.directory.glob("*.manifest.json")):
-            try:
-                manifest = load_manifest(sidecar)
-            except IncompatibleManifestError as exc:
-                log.warning("%s", exc)
-                continue
-            if manifest.state != "complete":
-                continue
-            zip_guess = sidecar.with_name(sidecar.name.removesuffix(".manifest.json") + ".zip")
-            path = zip_guess if zip_guess.is_file() else sidecar
-            found.append(summarize(manifest, path))
-        known = {item.backup_id for item in found}
+        known: set[str] = set()
         for archive in sorted(self.directory.glob("*.zip")):
-            if archive.name.endswith(".partial"):
+            if archive.is_symlink():
+                log.warning("ignoring symlinked ZIP %s: archives must be regular files", archive)
+                continue
+            if not archive.is_file():
                 continue
             try:
                 manifest = read_zip_manifest(archive)
-            except (IncompatibleManifestError, ArchiveError):
+            except (IncompatibleManifestError, ArchiveError) as exc:
+                log.warning("ignoring unavailable or invalid ZIP %s: %s", archive, exc)
                 continue
             if manifest.backup_id in known or manifest.state != "complete":
                 continue
+            known.add(manifest.backup_id)
             found.append(summarize(manifest, archive))
         return found
 
@@ -153,33 +152,19 @@ class ZipHomeDestination:
         for summary in self.list_history():
             if summary.backup_id == backup_id:
                 path = Path(summary.path)
-                if path.suffix == ".zip" and path.is_file():
+                if path.is_file() and not path.is_symlink():
                     return path
-                candidate = path.with_name(path.name.removesuffix(".manifest.json") + ".zip")
-                if candidate.is_file():
-                    return candidate
         return None
 
     def open_manifest(self, backup_id: str) -> Manifest:
-        sidecar_matches = []
-        if self.directory.is_dir():
-            sidecar_matches = list(self.directory.glob("*.manifest.json"))
-        for sidecar in sidecar_matches:
-            try:
-                manifest = load_manifest(sidecar)
-            except IncompatibleManifestError:
-                continue
-            if manifest.backup_id == backup_id:
-                archive = self.locate(backup_id)
-                if archive is not None:
-                    inner = read_zip_files(archive)
-                    if inner and not manifest.files:
-                        manifest.files = inner
-                return manifest
         located = self.locate(backup_id)
         if located is None:
             raise IncompatibleManifestError(f"backup {backup_id} not found in {self.directory}")
-        return read_zip_manifest(located)
+        manifest = read_zip_manifest(located)
+        if manifest.backup_id != backup_id or manifest.state != "complete":
+            raise IncompatibleManifestError(f"ZIP changed while locating backup {backup_id}")
+        manifest.directory = str(located)
+        return manifest
 
     def delete_backup(self, backup_id: str) -> None:
         archive = self.locate(backup_id)
@@ -227,6 +212,8 @@ def read_zip_manifest(archive: Path) -> Manifest:
             import json
 
             data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise IncompatibleManifestError(f"{archive} manifest must be a JSON object")
             manifest = parse_manifest_data(data, origin=str(archive))
             try:
                 jsonl = zf.read(INNER_FILES).decode("utf-8")
@@ -238,11 +225,20 @@ def read_zip_manifest(archive: Path) -> Manifest:
                 records = []
                 for line in jsonl.splitlines():
                     if line.strip():
-                        records.append(FileRecord.from_json(json.loads(line)))
+                        record = json.loads(line)
+                        if not isinstance(record, dict):
+                            raise IncompatibleManifestError(f"{archive} file record must be a JSON object")
+                        records.append(FileRecord.from_json(record))
                 manifest.files = records
+            if not manifest.files and any(
+                manifest.counts.get(key, 0) for key in ("added", "changed", "deleted")
+            ):
+                raise IncompatibleManifestError(f"{archive} is missing its expected file inventory")
             return manifest
-    except zipfile.BadZipFile as exc:
-        raise ArchiveError(f"corrupt zip {archive}: {exc}") from exc
+    except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, zlib.error) as exc:
+        raise ArchiveError(f"unreadable zip {archive}: {exc}") from exc
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise IncompatibleManifestError(f"invalid embedded ZIP metadata in {archive}: {exc}") from exc
 
 
 def read_zip_files(archive: Path) -> list[FileRecord]:
