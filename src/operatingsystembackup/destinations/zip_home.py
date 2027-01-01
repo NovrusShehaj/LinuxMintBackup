@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import zipfile
 import zlib
 from collections import Counter
@@ -13,7 +14,14 @@ from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
 from operatingsystembackup.fsutil import dest_inside_source, ensure_dir, free_bytes, is_writable_dir, resolve_path
 from operatingsystembackup.incremental import unique_zip_path, zip_stem
 from operatingsystembackup.manifest import MANIFEST_INNER_NAME, load_manifest, parse_manifest_data, summarize
-from operatingsystembackup.models import FileRecord, Manifest, ManifestSummary, StagingLocation, ValidationReport
+from operatingsystembackup.models import (
+    FileRecord,
+    InventoryItem,
+    Manifest,
+    ManifestSummary,
+    StagingLocation,
+    ValidationReport,
+)
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -274,6 +282,34 @@ def validate_arcname(name: str) -> str:
     if not parts:
         raise ArchiveError(f"refusing empty archive member {name!r}")
     return "/".join(parts)
+
+
+def can_pack(path: Path) -> bool:
+    """Return whether ``path`` is a file, or a symlink that leads to one.
+
+    A broken symlink has no content, and reading a socket or a named pipe fails
+    or never ends. ``/dev/null`` is allowed, because it reads as an empty file
+    and systemd uses links to it to disable a unit.
+    """
+    try:
+        found = path.stat()
+        return stat.S_ISREG(found.st_mode) or (
+            stat.S_ISCHR(found.st_mode)
+            and os.path.samestat(found, os.stat(os.devnull))
+        )
+    except OSError:
+        return False
+
+
+def split_packable(
+    items: list[InventoryItem],
+) -> tuple[list[InventoryItem], list[InventoryItem]]:
+    """Split ``items`` into those that a ZIP can store and those that it cannot."""
+    packable: list[InventoryItem] = []
+    skipped: list[InventoryItem] = []
+    for item in items:
+        (packable if can_pack(item.abs_path) else skipped).append(item)
+    return packable, skipped
 
 
 def pack_zip(

@@ -10,7 +10,7 @@ from typing import Any
 from operatingsystembackup import __app_name__
 from operatingsystembackup.copy_backend import materialize as copy_materialize
 from operatingsystembackup.destinations import get_destination
-from operatingsystembackup.destinations.zip_home import pack_zip, write_manifest_sidecar
+from operatingsystembackup.destinations.zip_home import pack_zip, split_packable, write_manifest_sidecar
 from operatingsystembackup.detect import detect
 from operatingsystembackup.errors import (
     ArchiveError,
@@ -85,6 +85,15 @@ def _use_rsync(adapter) -> bool:
     return probe().available
 
 
+def _skipped_files_warning(paths: list[Path], *, shown: int = 8) -> str:
+    more = f" and {len(paths) - shown} more" if len(paths) > shown else ""
+    return (
+        f"skipped {len(paths)} broken symlink(s) or special file(s) that a ZIP cannot store: "
+        + ", ".join(str(path) for path in paths[:shown])
+        + more
+    )
+
+
 def run_backup(
     request: BackupRequest,
     cfg: dict[str, Any] | None = None,
@@ -145,6 +154,16 @@ def run_backup(
         excludes,
         dest=dest_path if dest_path is not None else getattr(dest, "directory", None),
     )
+    file_warnings: list[str] = []
+    if request.destination_type not in {"internal", "external"}:
+        # Leave these out of the manifest too, so that it lists what the ZIP holds.
+        items, unpackable = split_packable(items)
+        if unpackable:
+            walk_skipped += len(unpackable)
+            file_warnings.append(_skipped_files_warning([item.abs_path for item in unpackable]))
+            log.warning("%s", file_warnings[-1])
+            for item in unpackable:
+                log.debug("not stored in the ZIP: %s", item.abs_path)
     estimate = estimate_bytes(items)
     space_path = dest_path
     if request.destination_type == "zip-home":
@@ -258,7 +277,7 @@ def run_backup(
             dry_run=True,
             counts=diff.counts,
             parent_id=manifest.parent_id,
-            warnings=list(packages.warnings),
+            warnings=[*file_warnings, *packages.warnings],
             skipped_sources=skipped_sources,
             package_warnings=list(packages.warnings),
         )
@@ -365,7 +384,7 @@ def run_backup(
         dry_run=False,
         counts=diff.counts,
         parent_id=manifest.parent_id,
-        warnings=list(packages.warnings),
+        warnings=[*file_warnings, *packages.warnings],
         skipped_sources=skipped_sources,
         package_warnings=list(packages.warnings),
     )
