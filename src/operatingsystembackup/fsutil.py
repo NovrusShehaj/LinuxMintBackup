@@ -14,7 +14,12 @@ def expand_path(value: Path | str) -> Path:
 
 
 def resolve_path(value: Path | str) -> Path:
-    return expand_path(value).resolve(strict=False)
+    path = expand_path(value)
+    try:
+        return path.resolve(strict=False)
+    except RuntimeError:
+        # Before Python 3.13, resolve() fails for a symlink that leads back to itself.
+        return Path(os.path.realpath(path))
 
 
 def is_relative_to(path: Path, parent: Path) -> bool:

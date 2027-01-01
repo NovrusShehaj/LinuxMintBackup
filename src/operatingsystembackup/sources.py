@@ -49,13 +49,13 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
     rel_s = rel.as_posix()
     if prefix == HOME_PREFIX:
         try:
-            rel_home = file_r.resolve(strict=False).relative_to(resolve_path(home))
+            rel_home = _resolve_folder(file_r).relative_to(resolve_path(home))
             return f"{HOME_PREFIX}/{rel_home.as_posix()}"
         except ValueError:
             return f"{HOME_PREFIX}/{rel_s}"
     if prefix == ETC_PREFIX:
         try:
-            rel_etc = file_r.resolve(strict=False).relative_to(resolve_path(Path("/etc")))
+            rel_etc = _resolve_folder(file_r).relative_to(resolve_path(Path("/etc")))
             return f"{ETC_PREFIX}/{rel_etc.as_posix()}"
         except ValueError:
             return f"{ETC_PREFIX}/{rel_s}"
@@ -64,6 +64,15 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
 
 def expand_excludes(excludes: list[str]) -> list[str]:
     return [str(Path(item).expanduser()) if item.startswith("~") else item for item in excludes]
+
+
+def _resolve_folder(path: Path) -> Path:
+    """Resolve the folder of ``path``, but keep its own name if it is a symlink.
+
+    A resolved link has the name of its target, and would then replace the
+    target in the backup.
+    """
+    return path.parent.resolve(strict=False) / path.name
 
 
 def is_excluded(path: Path, excludes: list[str], *, dest: Path | None = None) -> bool:

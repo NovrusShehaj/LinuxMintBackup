@@ -188,6 +188,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 - No Google Drive, OneDrive, or Dropbox
 - No systemd unit installer
 - No backup encryption
+- ZIP backups store the content of a symlink's target instead of the link. Links to folders are only kept by rsync.
 - No full-disk image
 - Windows incremental without rsync is copy + hardlink
 - Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/…` depending on the source path)
