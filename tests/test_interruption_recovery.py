@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import zipfile
 from pathlib import Path
 
@@ -241,7 +242,11 @@ def test_truncated_zip_member_does_not_stop_the_next_backup(
         assert run_backup(request, {}, adapter=MacOSAdapter()).kind == "full"
 
 
-def test_symlinked_archive_is_skipped_with_a_warning(tmp_path, force_copy, caplog):
+def test_symlinked_archive_is_skipped_with_a_warning(
+    tmp_path, force_copy, caplog, monkeypatch
+):
+    # CLI tests turn propagation off, and older pytest versions then capture nothing.
+    monkeypatch.setattr(logging.getLogger("operatingsystembackup"), "propagate", True)
     source = tmp_path / "source"
     source.mkdir()
     (source / "file.txt").write_text("content", encoding="utf-8")
