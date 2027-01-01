@@ -210,6 +210,31 @@ def test_link_to_an_unreadable_file(backups, tmp_path):
 
 
 @normal_user_only
+def test_link_into_a_folder_that_becomes_unreadable(backups, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("old.txt", "new.txt"):
+        (outside / name).write_text(name, encoding="utf-8")
+    backups.write({"file.txt": "content"})
+    (backups.source / "old-link.txt").symlink_to(outside / "old.txt")
+    backups.run()
+    (backups.source / "new-link.txt").symlink_to(outside / "new.txt")
+    outside.chmod(0)
+    try:
+        result = backups.run()
+    finally:
+        outside.chmod(0o700)
+    expected = {"file.txt": "content", "old-link.txt": "old.txt"}
+    if backups.kind == "external":
+        expected["new-link.txt"] = "new.txt"
+    else:
+        (warning,) = _unreadable_warnings(result)
+        assert "new-link.txt" in warning
+    assert result.counts["deleted"] == 0
+    assert backups.restored(result) == expected
+
+
+@normal_user_only
 def test_rsync_backup_reports_unreadable_files(tmp_path, monkeypatch):
     if not probe().available:
         pytest.skip("rsync is not available")
