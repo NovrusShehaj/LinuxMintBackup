@@ -8,7 +8,7 @@ from pathlib import Path
 
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
 from operatingsystembackup.process import run, which
-from operatingsystembackup.sources import classify_source
+from operatingsystembackup.sources import source_subdirs
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -123,11 +123,6 @@ def build_command(
     return cmd
 
 
-def dest_subdir_for_source(snapshot: Path, source: Path, *, home: Path | None = None) -> tuple[str, Path]:
-    prefix, _root = classify_source(source, home=home)
-    return prefix, snapshot / prefix
-
-
 def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
     log.info("OperatingSystemBackup: running %s", cmd[0])
     log.info("%s", " ".join(cmd))
@@ -153,16 +148,20 @@ def sync_sources(
     caps: RsyncCapabilities | None = None,
     home: Path | None = None,
 ) -> list[list[str]]:
-    """Rsync each source into snapshot/<prefix>/. Omits --link-dest when parent is missing."""
+    """Rsync each source into its own folder. Omits --link-dest when parent is missing.
+
+    Every source needs its own folder, because --delete removes what another
+    source has already copied there.
+    """
     caps = caps or probe()
     commands: list[list[str]] = []
     used_xattrs = bool(caps.xattrs)
-    for source in sources:
-        prefix, dest_dir = dest_subdir_for_source(snapshot, source, home=home)
+    for source, subdir in zip(sources, source_subdirs(sources, home=home)):
+        dest_dir = snapshot / subdir
         dest_dir.mkdir(parents=True, exist_ok=True)
         link = None
         if parent_snapshot is not None:
-            candidate = parent_snapshot / prefix
+            candidate = parent_snapshot / subdir
             if candidate.is_dir() and caps.link_dest:
                 link = candidate
         cmd = build_command(
