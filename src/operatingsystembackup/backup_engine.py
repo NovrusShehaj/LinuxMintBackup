@@ -32,8 +32,15 @@ from operatingsystembackup.incremental import (
 from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest
 from operatingsystembackup.models import BackupRequest, BackupResult, Manifest, PackageInventory
 from operatingsystembackup.platforms import get_adapter
-from operatingsystembackup.rsync_backend import build_command, dest_subdir_for_source, probe, sync_sources
-from operatingsystembackup.sources import discover_sources, estimate_bytes, merge_excludes, merge_source_lists, walk_inventory
+from operatingsystembackup.rsync_backend import build_command, probe, sync_sources
+from operatingsystembackup.sources import (
+    discover_sources,
+    estimate_bytes,
+    merge_excludes,
+    merge_source_lists,
+    source_subdirs,
+    walk_inventory,
+)
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -239,9 +246,9 @@ def run_backup(
         )
         if _use_rsync(adapter) and request.destination_type in {"internal", "external"}:
             parent_snap = dest.locate(parent.backup_id) if parent else None
-            for source in sources:
-                prefix, dest_dir = dest_subdir_for_source(planned or Path("."), source)
-                link = (parent_snap / prefix) if parent_snap is not None else None
+            for source, subdir in zip(sources, source_subdirs(sources)):
+                dest_dir = (planned or Path(".")) / subdir
+                link = (parent_snap / subdir) if parent_snap is not None else None
                 cmd = build_command(source, dest_dir, excludes, link_dest=link if link and link.is_dir() else None, dry_run=True)
                 log.info("would run: %s", " ".join(cmd))
         return BackupResult(

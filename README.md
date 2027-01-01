@@ -190,7 +190,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 - No backup encryption
 - No full-disk image
 - Windows incremental without rsync is copy + hardlink
-- Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/…` depending on the source path)
+- Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/<name>/…` depending on the source path). Sources outside home and `/etc` that have the same name are stored as `extra/<parent>-<id>/<name>/…`, so they cannot overwrite each other
 - No AUR helper inventory
 - Dry-run does not execute rsync (it reports the file diff and planned path)
 
