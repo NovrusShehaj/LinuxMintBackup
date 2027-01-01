@@ -244,7 +244,7 @@ def _require_complete_inventory(manifest: Manifest, archive: Path) -> None:
 
     The next incremental is compared with these records, so a file missing from
     them is never recorded as deleted and would come back on restore. Count
-    records, not unique paths: two sources can map to the same archive path.
+    records, not unique paths: a source that is listed twice repeats its paths.
     """
     listed = Counter(record.status for record in manifest.files)
     for status in ("added", "changed", "deleted"):

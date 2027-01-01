@@ -345,15 +345,14 @@ def test_missing_deletion_record_is_not_restored_silently(tmp_path, force_copy):
 
 @pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
 def test_complete_inventory_with_repeated_paths_is_still_a_parent(tmp_path, force_copy):
-    # Sources with the same folder name share archive paths, so the inventory
-    # has more records than unique paths. That is not an incomplete inventory.
-    sources = [tmp_path / parent / "docs" for parent in ("one", "two")]
-    for source in sources:
-        source.mkdir(parents=True)
-        (source / "same.txt").write_text(source.parent.name, encoding="utf-8")
+    # A source that is listed twice gives more records than unique paths. That
+    # is not an incomplete inventory.
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file.txt").write_text("content", encoding="utf-8")
     directory = tmp_path / "archives"
-    request = _zip_request(sources[0], directory)
-    request.sources = sources
+    request = _zip_request(source, directory)
+    request.sources = [source, source]
     first = run_backup(request, {}, adapter=MacOSAdapter())
     records = read_zip_manifest(Path(first.destination)).files
     assert len(records) == first.counts["added"] > len({rec.path for rec in records})
