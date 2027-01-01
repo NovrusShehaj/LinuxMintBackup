@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from operatingsystembackup import __app_name__
-from operatingsystembackup.copy_backend import materialize as copy_materialize
+from operatingsystembackup.copy_backend import keep_previous, materialize as copy_materialize
 from operatingsystembackup.destinations import get_destination
 from operatingsystembackup.destinations.zip_home import pack_zip, split_packable, write_manifest_sidecar
 from operatingsystembackup.detect import detect
@@ -30,7 +30,14 @@ from operatingsystembackup.incremental import (
     utc_now,
 )
 from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest
-from operatingsystembackup.models import BackupRequest, BackupResult, Manifest, PackageInventory
+from operatingsystembackup.models import (
+    BackupRequest,
+    BackupResult,
+    InventoryItem,
+    Manifest,
+    PackageInventory,
+    UnreadablePath,
+)
 from operatingsystembackup.platforms import get_adapter
 from operatingsystembackup.rsync_backend import build_command, probe, sync_sources
 from operatingsystembackup.sources import (
@@ -85,13 +92,14 @@ def _use_rsync(adapter) -> bool:
     return probe().available
 
 
-def _skipped_files_warning(paths: list[Path], *, shown: int = 8) -> str:
+def _warn_about_paths(reason: str, paths: list[Path], *, shown: int = 8) -> str:
+    """Log one short warning for ``paths``, and return it."""
     more = f" and {len(paths) - shown} more" if len(paths) > shown else ""
-    return (
-        f"skipped {len(paths)} broken symlink(s) or special file(s) that a ZIP cannot store: "
-        + ", ".join(str(path) for path in paths[:shown])
-        + more
-    )
+    warning = f"{reason}: " + ", ".join(str(path) for path in paths[:shown]) + more
+    log.warning("%s", warning)
+    for path in paths:
+        log.debug("not in this backup: %s", path)
+    return warning
 
 
 def run_backup(
@@ -149,21 +157,31 @@ def run_backup(
         log.info("%s", item)
     report.raise_if_failed()
 
+    unreadable: list[UnreadablePath] = []
     items, walk_skipped = walk_inventory(
         sources,
         excludes,
         dest=dest_path if dest_path is not None else getattr(dest, "directory", None),
+        unreadable=unreadable,
     )
     file_warnings: list[str] = []
-    if request.destination_type not in {"internal", "external"}:
-        # Leave these out of the manifest too, so that it lists what the ZIP holds.
-        items, unpackable = split_packable(items)
-        if unpackable:
-            walk_skipped += len(unpackable)
-            file_warnings.append(_skipped_files_warning([item.abs_path for item in unpackable]))
-            log.warning("%s", file_warnings[-1])
-            for item in unpackable:
-                log.debug("not stored in the ZIP: %s", item.abs_path)
+    is_drive = request.destination_type in {"internal", "external"}
+    # Leave out what the destination cannot store, so that the manifest is correct.
+    unstorable: list[InventoryItem] = []
+    if not is_drive:
+        items, unstorable = split_packable(items)
+        reason = "broken symlink(s) or special file(s) that a ZIP cannot store"
+    elif not _use_rsync(adapter):
+        unstorable = [item for item in items if item.is_special]
+        items = [item for item in items if not item.is_special]
+        reason = "socket(s) or other special file(s) that cannot be copied"
+    if unstorable:
+        walk_skipped += len(unstorable)
+        file_warnings.append(
+            _warn_about_paths(
+                f"skipped {len(unstorable)} {reason}", [item.abs_path for item in unstorable]
+            )
+        )
     estimate = estimate_bytes(items)
     space_path = dest_path
     if request.destination_type == "zip-home":
@@ -200,14 +218,23 @@ def run_backup(
 
     kind = "full" if parent is None else "incremental"
     checksum_always = request.checksum_always or (cfg.get("incremental") or {}).get("checksum") == "always"
-    diff = diff_against_parent(items, parent_index, checksum_always=checksum_always)
-    if kind == "full":
-        from operatingsystembackup.models import DiffResult
-
-        for item in items:
-            item.status = "added"
-        diff = DiffResult(added=list(items), changed=[], deleted=[], unchanged=[], skipped=walk_skipped)
-    diff.skipped = walk_skipped
+    diff = diff_against_parent(
+        items,
+        parent_index,
+        checksum_always=checksum_always,
+        unreadable=unreadable,
+        follow_links=not is_drive,
+    )
+    items = [*diff.added, *diff.changed, *diff.unchanged]
+    diff.skipped = walk_skipped + len(diff.unreadable) - len(unreadable)
+    if diff.unreadable:
+        file_warnings.append(
+            _warn_about_paths(
+                f"could not read {len(diff.unreadable)} file(s) or folder(s), "
+                "so this backup does not have their current version",
+                [entry.path for entry in diff.unreadable],
+            )
+        )
 
     backup_id = new_backup_id()
     moment = utc_now()
@@ -313,6 +340,16 @@ def run_backup(
                     parent_root=parent_snap,
                     kind=kind,
                 )
+            if parent_snap is not None:
+                missing = keep_previous(diff.kept, staging.path, parent_snap)
+                if missing:
+                    file_warnings.append(
+                        _warn_about_paths(
+                            f"could not keep the earlier version of {len(missing)} unreadable "
+                            "file(s). Older backups still have them",
+                            [path.relative_to(staging.path) for path in missing],
+                        )
+                    )
             write_metadata(staging.path, packages)
             manifest.state = "complete"
             manifest.directory = str(staging.final_path or staging.path)

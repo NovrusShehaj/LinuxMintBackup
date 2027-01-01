@@ -8,7 +8,8 @@ import shutil
 import stat
 from pathlib import Path
 
-from operatingsystembackup.models import DiffResult, InventoryItem
+from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem
+from operatingsystembackup.sources import hash_file
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -47,7 +48,7 @@ def hardlink_or_copy(src: Path, dest: Path) -> None:
         copy_one(src, dest)
 
 
-def _snapshot_has(item: InventoryItem, parent_file: Path) -> bool:
+def _snapshot_has(item: InventoryItem | FileRecord, parent_file: Path) -> bool:
     """Return whether the parent snapshot really holds this version of the file.
 
     The manifest is not enough. Older versions could store two files at the same
@@ -96,6 +97,34 @@ def materialize(
             hardlink_or_copy(parent_file, target)
         else:
             copy_one(item.abs_path, target)
+
+
+def keep_previous(
+    records: list[FileRecord], dest_root: Path, parent_root: Path
+) -> list[Path]:
+    """Carry over the last readable version of files that cannot be read now.
+
+    Return the files for which this was not possible.
+    """
+    missing: list[Path] = []
+    for record in records:
+        parent_file = parent_root / record.path
+        target = dest_root / record.path
+        try:
+            if os.path.lexists(target):
+                continue
+            if stat.S_ISLNK(record.mode) and parent_file.is_symlink():
+                copy_one(parent_file, target)
+            elif _snapshot_has(record, parent_file) or (
+                record.sha256 and hash_file(parent_file) == record.sha256
+            ):
+                hardlink_or_copy(parent_file, target)
+            else:
+                missing.append(target)
+        except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
+            log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
+            missing.append(target)
+    return missing
 
 
 def copy_tree(src: Path, dest: Path, *, dry_run: bool = False) -> None:

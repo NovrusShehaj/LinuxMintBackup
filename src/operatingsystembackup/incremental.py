@@ -6,11 +6,18 @@ import logging
 import secrets
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from operatingsystembackup.errors import IncompatibleManifestError
 from operatingsystembackup.manifest import chain_root_id
-from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem, Manifest, ManifestSummary
+from operatingsystembackup.models import (
+    DiffResult,
+    FileRecord,
+    InventoryItem,
+    Manifest,
+    ManifestSummary,
+    UnreadablePath,
+)
 from operatingsystembackup.sources import hash_file
 
 log = logging.getLogger("operatingsystembackup")
@@ -107,30 +114,47 @@ def parent_file_index(parent: ManifestSummary | None, opener) -> dict[str, FileR
     return reconstruct_inventory(chain)
 
 
+def _content_hash(item: InventoryItem, *, follow_links: bool) -> str | None:
+    """Hash the content of ``item``. Raise ``OSError`` if it cannot be read."""
+    if item.is_symlink:
+        if follow_links:
+            with item.abs_path.open("rb"):
+                pass
+        return None
+    if item.is_special:
+        return None
+    return hash_file(item.abs_path)
+
+
+def _is_unreadable(path: str, unreadable: set[str]) -> bool:
+    location = PurePosixPath(path)
+    return any(str(part) in unreadable for part in (location, *location.parents))
+
+
 def diff_against_parent(
     current: list[InventoryItem],
     parent_index: dict[str, FileRecord],
     *,
     checksum_always: bool = False,
+    unreadable: list[UnreadablePath] | None = None,
+    follow_links: bool = False,
 ) -> DiffResult:
-    current_map = {item.relpath: item for item in current}
+    """Compare the current files with the parent backup.
+
+    Files that cannot be read are not added or changed, and they are not deleted
+    either: ``kept`` lists the records of their last readable version.
+    ``unreadable`` holds what the inventory could not read. Use ``follow_links``
+    if the destination stores the content of a symlink's target.
+    """
+    unreadable = list(unreadable or [])
+    found: set[str] = set()
     added: list[InventoryItem] = []
     changed: list[InventoryItem] = []
     unchanged: list[InventoryItem] = []
 
     for item in current:
         previous = parent_index.get(item.relpath)
-        if previous is None:
-            item.status = "added"
-            if not item.is_symlink:
-                try:
-                    item.sha256 = hash_file(item.abs_path)
-                except OSError:
-                    item.sha256 = None
-            added.append(item)
-            continue
-
-        meta_same = (
+        meta_same = previous is not None and (
             item.size == previous.size
             and item.mtime_ns == previous.mtime_ns
             and item.mode == previous.mode
@@ -139,43 +163,58 @@ def diff_against_parent(
             item.status = "unchanged"
             item.sha256 = previous.sha256
             unchanged.append(item)
+            found.add(item.relpath)
             continue
 
-        sha = previous.sha256
-        if not item.is_symlink:
-            try:
-                sha = hash_file(item.abs_path)
-            except OSError:
-                sha = None
-        item.sha256 = sha
-        if sha and previous.sha256 and sha == previous.sha256 and not checksum_always:
-            item.status = "unchanged"
-            unchanged.append(item)
-        elif meta_same and not checksum_always:
-            item.status = "unchanged"
-            unchanged.append(item)
-        elif sha and previous.sha256 and sha == previous.sha256:
+        try:
+            item.sha256 = _content_hash(item, follow_links=follow_links)
+        except FileNotFoundError:
+            continue  # deleted after the inventory was made
+        except OSError:
+            unreadable.append(UnreadablePath(item.abs_path, item.relpath))
+            continue
+
+        found.add(item.relpath)
+        if previous is None:
+            item.status = "added"
+            added.append(item)
+        elif (item.sha256 and item.sha256 == previous.sha256) or (
+            item.sha256 is None and meta_same
+        ):
             item.status = "unchanged"
             unchanged.append(item)
         else:
             item.status = "changed"
             changed.append(item)
 
+    unreadable_paths = {str(PurePosixPath(entry.relpath)) for entry in unreadable}
+    kept: list[FileRecord] = []
     deleted: list[FileRecord] = []
     for path, record in parent_index.items():
-        if path not in current_map:
-            deleted.append(
-                FileRecord(
-                    path=record.path,
-                    size=record.size,
-                    mtime_ns=record.mtime_ns,
-                    mode=record.mode,
-                    sha256=record.sha256,
-                    status="deleted",
-                )
+        if path in found:
+            continue
+        if unreadable_paths and _is_unreadable(path, unreadable_paths):
+            kept.append(record)
+            continue
+        deleted.append(
+            FileRecord(
+                path=record.path,
+                size=record.size,
+                mtime_ns=record.mtime_ns,
+                mode=record.mode,
+                sha256=record.sha256,
+                status="deleted",
             )
+        )
     deleted.sort(key=lambda rec: rec.path)
-    return DiffResult(added=added, changed=changed, deleted=deleted, unchanged=unchanged)
+    return DiffResult(
+        added=added,
+        changed=changed,
+        deleted=deleted,
+        unchanged=unchanged,
+        kept=kept,
+        unreadable=unreadable,
+    )
 
 
 def records_for_manifest(diff: DiffResult, *, kind: str) -> list[FileRecord]:

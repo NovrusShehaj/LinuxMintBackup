@@ -290,6 +290,9 @@ def can_pack(path: Path) -> bool:
     A broken symlink has no content, and reading a socket or a named pipe fails
     or never ends. ``/dev/null`` is allowed, because it reads as an empty file
     and systemd uses links to it to disable a unit.
+
+    A file without access is not broken. It is accepted here, so that the
+    comparison with the parent backup reports it and keeps its last version.
     """
     try:
         found = path.stat()
@@ -297,6 +300,8 @@ def can_pack(path: Path) -> bool:
             stat.S_ISCHR(found.st_mode)
             and os.path.samestat(found, os.stat(os.devnull))
         )
+    except PermissionError:
+        return True
     except OSError:
         return False
 
