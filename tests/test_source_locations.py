@@ -179,3 +179,31 @@ def test_backups_with_the_old_layout_can_be_continued(tmp_path, backend, monkeyp
     assert sorted(_texts(tmp_path / "new").values()) == ["one", "second"]
     restore(destination, old.backup_id, tmp_path / "old")
     assert _texts(tmp_path / "old")
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
+@pytest.mark.parametrize("old_backups", [1, 2, 3])
+def test_old_backup_does_not_provide_the_file_of_another_source(
+    tmp_path, backend, old_backups, monkeypatch
+):
+    sources = [tmp_path / "one" / "docs", tmp_path / "two" / "docs"]
+    for number, source in enumerate(sources):
+        # The files have the same size, so only the time tells them apart.
+        _write(source, {"same.txt": f"text {number}"})
+        os.utime(source / "same.txt", (1_700_000_000 + number * 60,) * 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sources_module,
+            "source_prefixes",
+            lambda items, home=None: [classify_source(item, home=home)[0] for item in items],
+        )
+        for _ in range(old_backups):
+            _backup(backend, tmp_path / "dest", sources)
+
+    # The remaining source has a unique name now, so it uses the old path.
+    for number, source in enumerate(sources):
+        new, destination = _backup(backend, tmp_path / "dest", [source])
+        restore(destination, new.backup_id, tmp_path / f"new-{number}")
+        assert _texts(tmp_path / f"new-{number}") == {
+            "extra/docs/same.txt": f"text {number}"
+        }
