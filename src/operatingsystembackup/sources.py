@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from operatingsystembackup.errors import InaccessibleSourceError
 from operatingsystembackup.fsutil import expand_path, is_relative_to, resolve_path
-from operatingsystembackup.models import InventoryItem
+from operatingsystembackup.models import InventoryItem, UnreadablePath
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -219,25 +219,45 @@ def walk_inventory(
     *,
     dest: Path | None = None,
     home: Path | None = None,
+    unreadable: list[UnreadablePath] | None = None,
 ) -> tuple[list[InventoryItem], int]:
+    """List the files of all sources, and count what had to be skipped.
+
+    Files and folders that cannot be read are added to ``unreadable``.
+    """
     home = home or Path.home()
     items: list[InventoryItem] = []
     skipped = 0
+
+    def skip(path: Path, root: Path, prefix: str, error: OSError) -> None:
+        nonlocal skipped
+        skipped += 1
+        log.debug("skip unreadable %s: %s", path, error)
+        # A file that was deleted in the meantime is not unreadable.
+        if unreadable is not None and not isinstance(error, FileNotFoundError):
+            relpath = archive_relpath(root, path, prefix, home=home)
+            unreadable.append(UnreadablePath(path, relpath))
+
     for source, prefix in zip(sources, source_prefixes(sources, home=home)):
         root = resolve_path(source)
         log.debug("source %s is stored under %s", source, prefix)
         try:
             walk_root = root if root.is_dir() else root.parent
-        except OSError:
-            skipped += 1
+        except OSError as exc:
+            skip(root, root, prefix, exc)
             continue
         if root.is_file() or root.is_symlink():
             try:
                 items.append(_item_for(root, root, prefix, home))
-            except OSError:
-                skipped += 1
+            except OSError as exc:
+                skip(root, root, prefix, exc)
             continue
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+        def skip_folder(error: OSError, root: Path = root, prefix: str = prefix) -> None:
+            # os.walk ignores folders that it cannot open, unless it gets a handler.
+            skip(Path(error.filename or root), root, prefix, error)
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=skip_folder, followlinks=False):
             current = Path(dirpath)
             dirnames[:] = [
                 name
@@ -250,9 +270,8 @@ def walk_inventory(
                     continue
                 try:
                     items.append(_item_for(path, root, prefix, home))
-                except OSError:
-                    skipped += 1
-                    log.debug("skip unreadable %s", path, exc_info=True)
+                except OSError as exc:
+                    skip(path, root, prefix, exc)
     items.sort(key=lambda item: item.relpath)
     return items, skipped
 

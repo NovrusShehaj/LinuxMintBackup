@@ -119,6 +119,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Local POSIX disk: rsync into a new snapshot directory with `--link-dest` pointing at the last **complete** snapshot (not a dangling `latest` on first run). `--link-dest` is omitted when there is no parent. `--delete` applies only inside that snapshot prefix, never to the backup root.
 - Local Windows / rsync-unavailable: copy added/changed files; `os.link` unchanged files from the parent snapshot when the volume allows it.
 - ZIP and cloud: full pack, then delta packs plus parent ids. Restore replays the chain and honors deletions.
+- Files and folders that cannot be read, for example without `sudo`, do not stop the backup. They are skipped with a warning, and the last version that could be read is kept if an earlier backup in the chain has one.
 - Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted. Full backups list every file (via `files.jsonl`).
 - Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed.
 

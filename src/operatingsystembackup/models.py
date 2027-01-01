@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -86,6 +87,25 @@ class InventoryItem:
     is_symlink: bool = False
     sha256: str | None = None
     status: FileStatus | None = None
+
+    @property
+    def is_special(self) -> bool:
+        """Whether this is a socket, a named pipe or a device.
+
+        These have no content to copy, and reading a named pipe never ends.
+        """
+        return any(
+            check(self.mode)
+            for check in (stat.S_ISSOCK, stat.S_ISFIFO, stat.S_ISCHR, stat.S_ISBLK)
+        )
+
+
+@dataclass(frozen=True)
+class UnreadablePath:
+    """A file or folder that exists, but that the backup cannot read."""
+
+    path: Path
+    relpath: str
 
 
 @dataclass
@@ -210,6 +230,8 @@ class DiffResult:
     deleted: list[FileRecord]
     unchanged: list[InventoryItem]
     skipped: int = 0
+    kept: list[FileRecord] = field(default_factory=list)
+    unreadable: list[UnreadablePath] = field(default_factory=list)
 
     @property
     def counts(self) -> dict[str, int]:
