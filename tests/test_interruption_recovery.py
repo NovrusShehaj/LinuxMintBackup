@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import zipfile
 from pathlib import Path
 
@@ -8,7 +9,11 @@ import pytest
 from operatingsystembackup import backup_engine
 from operatingsystembackup.backup_engine import run_backup
 from operatingsystembackup.destinations.local import LocalDriveDestination
-from operatingsystembackup.destinations.zip_home import ZipHomeDestination
+from operatingsystembackup.destinations.zip_home import (
+    INNER_FILES,
+    ZipHomeDestination,
+    read_zip_manifest,
+)
 from operatingsystembackup.errors import IncompatibleManifestError
 from operatingsystembackup.manifest import MANIFEST_INNER_NAME
 from operatingsystembackup.models import BackupRequest
@@ -253,3 +258,101 @@ def test_symlinked_archive_is_skipped_with_a_warning(tmp_path, force_copy, caplo
     with caplog.at_level("WARNING", logger="operatingsystembackup"):
         assert ZipHomeDestination(directory, sources=[source]).list_history() == []
     assert "ignoring symlinked ZIP" in caplog.text
+
+
+def _rewrite_inventory(archive: Path, edit) -> None:
+    """Replace the embedded file records and keep the archive otherwise valid."""
+    with zipfile.ZipFile(archive) as zf:
+        members = [(info, zf.read(info)) for info in zf.infolist()]
+    with zipfile.ZipFile(archive, "w") as zf:
+        for info, data in members:
+            if info.filename == INNER_FILES:
+                records = [json.loads(line) for line in data.decode("utf-8").splitlines()]
+                data = "".join(json.dumps(rec) + "\n" for rec in edit(records)).encode()
+            zf.writestr(info, data)
+
+
+def _without(name: str):
+    return lambda records: [rec for rec in records if not rec["path"].endswith(name)]
+
+
+def _with_wrong_status(records):
+    return [{**rec, "status": "changed"} for rec in records]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [_without("remove.txt"), lambda records: records + records[:1], _with_wrong_status],
+    ids=["missing_record", "extra_record", "wrong_status"],
+)
+def test_inventory_that_does_not_match_counts_is_not_a_parent(
+    tmp_path, force_copy, edit
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "keep.txt").write_text("keep", encoding="utf-8")
+    (source / "remove.txt").write_text("remove", encoding="utf-8")
+    directory = tmp_path / "archives"
+    request = _zip_request(source, directory)
+    first = run_backup(request, {}, adapter=MacOSAdapter())
+    _rewrite_inventory(Path(first.destination), edit)
+
+    dest = ZipHomeDestination(directory, sources=[source])
+    assert dest.list_history() == []
+    with pytest.raises(IncompatibleManifestError, match="inventory is incomplete"):
+        read_zip_manifest(Path(first.destination))
+
+    (source / "remove.txt").unlink()
+    second = run_backup(request, {}, adapter=MacOSAdapter())
+    assert second.kind == "full"
+    assert second.parent_id is None
+    assert _restore_texts(dest, second.backup_id, tmp_path / "restored") == {
+        "keep.txt": "keep"
+    }
+
+
+def test_missing_deletion_record_is_not_restored_silently(tmp_path, force_copy):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "keep.txt").write_text("keep", encoding="utf-8")
+    (source / "remove.txt").write_text("remove", encoding="utf-8")
+    directory = tmp_path / "archives"
+    request = _zip_request(source, directory)
+    first = run_backup(request, {}, adapter=MacOSAdapter())
+    (source / "remove.txt").unlink()
+    (source / "added.txt").write_text("added", encoding="utf-8")
+    second = run_backup(request, {}, adapter=MacOSAdapter())
+    assert second.kind == "incremental"
+    _rewrite_inventory(Path(second.destination), _without("remove.txt"))
+
+    # Restoring this backup would bring remove.txt back, so it is refused.
+    dest = ZipHomeDestination(directory, sources=[source])
+    with pytest.raises(IncompatibleManifestError):
+        restore(dest, second.backup_id, tmp_path / "refused")
+
+    third = run_backup(request, {}, adapter=MacOSAdapter())
+    assert third.parent_id == first.backup_id
+    assert _restore_texts(dest, third.backup_id, tmp_path / "restored") == {
+        "keep.txt": "keep",
+        "added.txt": "added",
+    }
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
+def test_complete_inventory_with_repeated_paths_is_still_a_parent(tmp_path, force_copy):
+    # Sources with the same folder name share archive paths, so the inventory
+    # has more records than unique paths. That is not an incomplete inventory.
+    sources = [tmp_path / parent / "docs" for parent in ("one", "two")]
+    for source in sources:
+        source.mkdir(parents=True)
+        (source / "same.txt").write_text(source.parent.name, encoding="utf-8")
+    directory = tmp_path / "archives"
+    request = _zip_request(sources[0], directory)
+    request.sources = sources
+    first = run_backup(request, {}, adapter=MacOSAdapter())
+    records = read_zip_manifest(Path(first.destination)).files
+    assert len(records) == first.counts["added"] > len({rec.path for rec in records})
+
+    second = run_backup(request, {}, adapter=MacOSAdapter())
+    assert second.kind == "incremental"
+    assert second.parent_id == first.backup_id

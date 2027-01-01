@@ -6,6 +6,7 @@ import logging
 import os
 import zipfile
 import zlib
+from collections import Counter
 from pathlib import Path
 
 from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
@@ -230,15 +231,29 @@ def read_zip_manifest(archive: Path) -> Manifest:
                             raise IncompatibleManifestError(f"{archive} file record must be a JSON object")
                         records.append(FileRecord.from_json(record))
                 manifest.files = records
-            if not manifest.files and any(
-                manifest.counts.get(key, 0) for key in ("added", "changed", "deleted")
-            ):
-                raise IncompatibleManifestError(f"{archive} is missing its expected file inventory")
+            _require_complete_inventory(manifest, archive)
             return manifest
     except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, zlib.error) as exc:
         raise ArchiveError(f"unreadable zip {archive}: {exc}") from exc
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise IncompatibleManifestError(f"invalid embedded ZIP metadata in {archive}: {exc}") from exc
+
+
+def _require_complete_inventory(manifest: Manifest, archive: Path) -> None:
+    """Reject an archive whose file records do not match its manifest counts.
+
+    The next incremental is compared with these records, so a file missing from
+    them is never recorded as deleted and would come back on restore. Count
+    records, not unique paths: two sources can map to the same archive path.
+    """
+    listed = Counter(record.status for record in manifest.files)
+    for status in ("added", "changed", "deleted"):
+        expected = manifest.counts.get(status)
+        if expected is not None and listed[status] != expected:
+            raise IncompatibleManifestError(
+                f"{archive} file inventory is incomplete or inconsistent: "
+                f"{listed[status]} {status} files listed, manifest counts {expected}"
+            )
 
 
 def read_zip_files(archive: Path) -> list[FileRecord]:
