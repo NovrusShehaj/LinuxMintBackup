@@ -5,11 +5,15 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 from pathlib import Path
 
 from operatingsystembackup.models import DiffResult, InventoryItem
 
 log = logging.getLogger("operatingsystembackup")
+
+# FAT stores modification times in steps of two seconds.
+_MTIME_TOLERANCE_NS = 2_000_000_000
 
 
 def _ensure_parent(path: Path) -> None:
@@ -43,6 +47,23 @@ def hardlink_or_copy(src: Path, dest: Path) -> None:
         copy_one(src, dest)
 
 
+def _snapshot_has(item: InventoryItem, parent_file: Path) -> bool:
+    """Return whether the parent snapshot really holds this version of the file.
+
+    The manifest is not enough. Older versions could store two files at the same
+    path, and the snapshot can then hold the other one.
+    """
+    try:
+        found = parent_file.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(found.st_mode)
+        and found.st_size == item.size
+        and abs(found.st_mtime_ns - item.mtime_ns) <= _MTIME_TOLERANCE_NS
+    )
+
+
 def materialize(
     items: list[InventoryItem],
     dest_root: Path,
@@ -55,7 +76,8 @@ def materialize(
     """Build a complete snapshot tree at dest_root.
 
     Full copies every source file. Incremental copies added/changed files and
-    hardlinks unchanged files from parent_root when possible.
+    hardlinks unchanged files from parent_root when possible. Symlinks are always
+    created again, because macOS would hardlink the target instead of the link.
     """
     if dry_run:
         log.info("copy backend dry-run: %s files", len(items))
@@ -70,7 +92,7 @@ def materialize(
     for item in diff.unchanged:
         parent_file = parent_root / item.relpath
         target = dest_root / item.relpath
-        if parent_file.exists() or parent_file.is_symlink():
+        if not item.is_symlink and _snapshot_has(item, parent_file):
             hardlink_or_copy(parent_file, target)
         else:
             copy_one(item.abs_path, target)

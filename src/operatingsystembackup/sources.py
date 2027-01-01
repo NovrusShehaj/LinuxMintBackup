@@ -6,7 +6,10 @@ import fnmatch
 import hashlib
 import logging
 import os
-from pathlib import Path
+import re
+import unicodedata
+from collections import defaultdict
+from pathlib import Path, PurePosixPath
 
 from operatingsystembackup.errors import InaccessibleSourceError
 from operatingsystembackup.fsutil import expand_path, is_relative_to, resolve_path
@@ -36,6 +39,51 @@ def classify_source(path: Path, *, home: Path | None = None) -> tuple[str, Path]
     except (OSError, ValueError):
         pass
     return f"{EXTRA_PREFIX}/{resolved.name or 'src'}", resolved
+
+
+def _clash_key(prefix: str) -> str:
+    # Windows, macOS and exFAT drives treat "Docs" and "docs" as one folder.
+    return unicodedata.normalize("NFC", prefix).casefold()
+
+
+def _unique_prefix(root: Path) -> str:
+    parent = root.parent.name or re.sub(r"\W+", "", root.drive) or "root"
+    path_id = hashlib.sha256(os.fsencode(root)).hexdigest()[:8]
+    return f"{EXTRA_PREFIX}/{parent}-{path_id}/{root.name or 'src'}"
+
+
+def source_prefixes(sources: list[Path], *, home: Path | None = None) -> list[str]:
+    """Return the archive prefix of each source, in order.
+
+    Sources in home and /etc share a prefix, because their files keep their path
+    below it. Other sources use ``extra/<name>``. When different sources have the
+    same name, each gets ``extra/<parent>-<id>/<name>``. The id depends only on
+    the source path, so reordering the sources cannot swap their files.
+    """
+    classified = [classify_source(source, home=home) for source in sources]
+    roots: dict[str, set[Path]] = defaultdict(set)
+    for prefix, root in classified:
+        roots[_clash_key(prefix)].add(root)
+    return [
+        _unique_prefix(root)
+        if prefix not in {HOME_PREFIX, ETC_PREFIX} and len(roots[_clash_key(prefix)]) > 1
+        else prefix
+        for prefix, root in classified
+    ]
+
+
+def source_subdirs(sources: list[Path], *, home: Path | None = None) -> list[str]:
+    """Return the snapshot folder that receives each source, as in the manifest.
+
+    This is the folder for the contents of a source folder, or the folder that
+    holds a source file.
+    """
+    subdirs: list[str] = []
+    for source, prefix in zip(sources, source_prefixes(sources, home=home)):
+        root = resolve_path(source)
+        location = PurePosixPath(archive_relpath(root, root, prefix, home=home))
+        subdirs.append(str(location.parent if root.is_file() else location))
+    return subdirs
 
 
 def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Path | None = None) -> str:
@@ -166,8 +214,9 @@ def walk_inventory(
     home = home or Path.home()
     items: list[InventoryItem] = []
     skipped = 0
-    for source in sources:
-        prefix, root = classify_source(source, home=home)
+    for source, prefix in zip(sources, source_prefixes(sources, home=home)):
+        root = resolve_path(source)
+        log.debug("source %s is stored under %s", source, prefix)
         try:
             walk_root = root if root.is_dir() else root.parent
         except OSError:
@@ -175,7 +224,7 @@ def walk_inventory(
             continue
         if root.is_file() or root.is_symlink():
             try:
-                items.append(_item_for(root, source, prefix, home))
+                items.append(_item_for(root, root, prefix, home))
             except OSError:
                 skipped += 1
             continue
@@ -191,7 +240,7 @@ def walk_inventory(
                 if is_excluded(path, excludes, dest=dest):
                     continue
                 try:
-                    items.append(_item_for(path, source, prefix, home))
+                    items.append(_item_for(path, root, prefix, home))
                 except OSError:
                     skipped += 1
                     log.debug("skip unreadable %s", path, exc_info=True)
