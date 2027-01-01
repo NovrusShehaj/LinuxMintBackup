@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import zipfile
 from pathlib import Path
@@ -43,6 +44,22 @@ def apply_deletions(root: Path, records: list[FileRecord], *, dry_run: bool = Fa
     return count
 
 
+def _remove_empty_folder(path: Path, name: str) -> None:
+    """Make room for the file ``name`` if only empty folders are left at ``path``.
+
+    Backups only list files, so deleting the files of a folder leaves it behind.
+    """
+    if not path.is_dir():
+        return
+    if any(entry.is_symlink() or not entry.is_dir() for entry in path.rglob("*")):
+        raise ArchiveError(
+            f"cannot restore {name!r}: the folder {path} contains other files. "
+            "Please restore to an empty folder"
+        )
+    for folder, _folders, _files in os.walk(path, topdown=False):
+        os.rmdir(folder)
+
+
 def extract_zip(archive: Path, target: Path, *, dry_run: bool = False) -> None:
     try:
         with zipfile.ZipFile(archive) as zf:
@@ -56,10 +73,22 @@ def extract_zip(archive: Path, target: Path, *, dry_run: bool = False) -> None:
                 if dry_run:
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                _remove_empty_folder(dest, name)
                 with zf.open(info, "r") as src, dest.open("wb") as out:
                     shutil.copyfileobj(src, out)
     except zipfile.BadZipFile as exc:
         raise ArchiveError(f"corrupt zip {archive}: {exc}") from exc
+
+
+def _apply_backup(archive: Path, target: Path, manifest: Manifest, *, dry_run: bool) -> None:
+    """Apply one backup of a chain to the files that the earlier backups restored.
+
+    Deletions come first. A deleted file can be in the way of a new folder, and
+    after a rename from ``Notes`` to ``notes`` both names are the same file on
+    Windows and macOS.
+    """
+    apply_deletions(target, manifest.files, dry_run=dry_run)
+    extract_zip(archive, target, dry_run=dry_run)
 
 
 def restore(
@@ -92,8 +121,7 @@ def restore(
             if archive is None:
                 raise IncompatibleManifestError(f"zip for {item.backup_id} is missing")
             log.info("OperatingSystemBackup: applying zip %s", archive)
-            extract_zip(archive, target, dry_run=dry_run)
-            apply_deletions(target, item.files, dry_run=dry_run)
+            _apply_backup(archive, target, item, dry_run=dry_run)
         return manifest
 
     if kind == "cloud":
@@ -106,8 +134,7 @@ def restore(
                 pack_name = "full.zip" if item.kind == "full" else "delta.zip"
                 local_pack = tmp_path / f"{item.backup_id}-{pack_name}"
                 destination.provider.download(f"{prefix}/{pack_name}", local_pack)
-                extract_zip(local_pack, target, dry_run=dry_run)
-                apply_deletions(target, item.files, dry_run=dry_run)
+                _apply_backup(local_pack, target, item, dry_run=dry_run)
         return manifest
 
     raise ArchiveError(f"cannot restore destination kind {kind!r}")
