@@ -7,13 +7,14 @@ import logging
 import os
 import shutil
 import stat
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from operatingsystembackup.copy_backend import copy_tree
 from operatingsystembackup.destinations.zip_home import read_zip_folders, validate_arcname
-from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
+from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError, OSBackupError
 from operatingsystembackup.fsutil import short_list
 from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
 from operatingsystembackup.models import FileRecord, FolderRecord, Manifest
@@ -271,6 +272,42 @@ def _apply_backup(
     extract_zip(archive, target, restored, dry_run=dry_run)
 
 
+def _find_missing(destination, manifest: Manifest, snapshot: Path) -> str:
+    """Describe the files that are in the list of a drive backup, but not in ``snapshot``.
+
+    Older versions could delete a part of an old backup and keep it in the list.
+    They also listed files that they could not read.
+    """
+    try:
+        records = reconstruct_inventory(
+            load_parent_chain(manifest.backup_id, destination.open_manifest)
+        )
+    except IncompatibleManifestError:  # the parent is gone, which a restore does not need
+        records = {item.path: item for item in manifest.files if item.status != "deleted"}
+    # Only files count. Older versions listed broken links with a wrong name.
+    missing = [
+        path
+        for path, record in records.items()
+        if stat.S_IFMT(record.mode) in {0, stat.S_IFREG} and not os.path.lexists(snapshot / path)
+    ]
+    if missing:
+        # A drive can store the same name with other characters, for example "e" and an accent.
+        # Names in the list do not count, because both names can also be different files.
+        stored = (
+            Path(folder, name).relative_to(snapshot).as_posix()
+            for folder, _names, files in os.walk(snapshot)
+            for name in files
+        )
+        renamed = {unicodedata.normalize("NFC", path) for path in stored if path not in records}
+        missing = [path for path in missing if unicodedata.normalize("NFC", path) not in renamed]
+    if not missing:
+        return ""
+    return (
+        f"this backup is not complete. {len(missing)} file(s) of its list are missing in "
+        f"{snapshot}: {short_list(missing)}"
+    )
+
+
 def restore(
     destination,
     backup_id: str,
@@ -291,7 +328,15 @@ def restore(
         if snapshot is None:
             raise IncompatibleManifestError(f"snapshot directory for {backup_id} is missing")
         log.info("OperatingSystemBackup: restoring local snapshot %s -> %s", snapshot, target)
-        copy_tree(snapshot, target, dry_run=dry_run)
+        missing = _find_missing(destination, manifest, snapshot)
+        try:
+            copy_tree(snapshot, target, dry_run=dry_run)
+        except OSBackupError as exc:
+            raise OSBackupError(f"{exc}. Also, {missing}" if missing else str(exc)) from exc
+        if missing:
+            raise OSBackupError(
+                missing if dry_run else f"{missing}. Everything else was restored to {target}"
+            )
         return manifest
 
     chain = load_parent_chain(backup_id, destination.open_manifest)
