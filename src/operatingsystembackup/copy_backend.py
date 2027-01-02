@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import shutil
 import stat
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from operatingsystembackup.errors import OSBackupError
-from operatingsystembackup.fsutil import allow_reading, short_list
+from operatingsystembackup.fsutil import allow_reading, is_writable_dir, short_list
 from operatingsystembackup.models import (
     DiffResult,
     FileRecord,
@@ -44,16 +46,40 @@ def copy_one(src: Path, dest: Path) -> None:
     allow_reading(dest)
 
 
-def _store(item: InventoryItem, dest: Path, missed: MissedFiles) -> None:
-    """Copy ``item`` to ``dest``, or add it to ``missed`` if it is gone or unreadable."""
-    try:
-        copy_one(item.abs_path, dest)
-    except OSError:
-        if not note_missed(item, missed):
-            # The file is there, so this raises again if the destination has a problem.
+def _is_drive_problem(error: OSError, root: Path) -> bool:
+    """Return whether the drive of ``root`` has a problem, and not only one file.
+
+    Drives can refuse single files. For example, FAT and exFAT do not allow
+    symlinks, names like ``what?`` and files that are too large.
+    """
+    if error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EIO}:
+        return True  # there can still be space for the small file of the next check
+    return not root.is_dir() or not is_writable_dir(root)
+
+
+def store(item: InventoryItem, root: Path, missed: MissedFiles) -> None:
+    """Copy ``item`` into the snapshot ``root``, or add it to ``missed``.
+
+    Raise an error if the drive has a problem that would also affect other files.
+    """
+    dest = root / item.relpath
+    for attempt in (1, 2):  # the file could just have been replaced
+        try:
             copy_one(item.abs_path, dest)
-        elif os.path.lexists(dest):
-            dest.unlink()
+            return
+        except OSError as exc:
+            if not note_missed(item, missed):
+                if attempt == 1 and exc.errno != errno.EFBIG:
+                    continue
+                if exc.errno not in missed.refused_with:
+                    if _is_drive_problem(exc, root):
+                        raise
+                    missed.refused_with.add(exc.errno)
+                log.debug("the drive cannot store %s", item.abs_path, exc_info=True)
+                missed.unstorable.append(item)
+        with contextlib.suppress(OSError):
+            dest.unlink()  # a part of the file can be there
+        return
 
 
 def hardlink_or_copy(src: Path, dest: Path) -> None:
@@ -110,10 +136,10 @@ def materialize(
     dest_root.mkdir(parents=True, exist_ok=True)
     if kind == "full" or diff is None or parent_root is None:
         for item in items:
-            _store(item, dest_root / item.relpath, missed)
+            store(item, dest_root, missed)
         return missed
     for item in [*diff.added, *diff.changed]:
-        _store(item, dest_root / item.relpath, missed)
+        store(item, dest_root, missed)
     # A hardlink would keep the old permissions.
     touched = {item.relpath for item in diff.touched}
     for item in diff.unchanged:
@@ -124,73 +150,98 @@ def materialize(
             and item.relpath not in touched
             and snapshot_has(item, parent_file)
         ):
-            hardlink_or_copy(parent_file, target)
-        else:
-            _store(item, target, missed)
+            with contextlib.suppress(OSError):
+                hardlink_or_copy(parent_file, target)
+                continue
+        store(item, dest_root, missed)
     return missed
 
 
-def _open_folder(folder: Path, opened: dict[Path, os.stat_result]) -> None:
-    """Make sure that it is possible to add a file to ``folder``, and remember its details."""
-    while not folder.exists():
-        folder = folder.parent
-    if folder.is_dir() and folder not in opened:
-        found = opened[folder] = folder.stat()
-        if not os.access(folder, os.W_OK | os.X_OK):
-            folder.chmod(stat.S_IMODE(found.st_mode) | 0o700)
+@contextlib.contextmanager
+def writable_folders() -> Iterator[Callable[[Path], None]]:
+    """Yield a function that lets the current user add files to a folder in a snapshot.
+
+    The folders get their permissions and dates back at the end.
+    """
+    opened: dict[Path, os.stat_result] = {}
+
+    def open_folder(folder: Path) -> None:
+        while not folder.exists():
+            folder = folder.parent
+        if folder.is_dir() and folder not in opened:
+            found = opened[folder] = folder.stat()
+            if not os.access(folder, os.W_OK | os.X_OK):
+                folder.chmod(stat.S_IMODE(found.st_mode) | 0o700)
+
+    yield open_folder
+    for folder, found in opened.items():
+        with contextlib.suppress(OSError):
+            os.utime(folder, ns=(found.st_atime_ns, found.st_mtime_ns))
+            folder.chmod(stat.S_IMODE(found.st_mode))
+
+
+def is_behind_link(target: Path, root: Path) -> bool:
+    """Return whether ``target`` is in another place than the snapshot ``root``.
+
+    This happens if a link replaced a folder during the backup.
+    """
+    folders = target.parents[: len(target.parts) - len(root.parts) - 1]
+    return any(folder.is_symlink() for folder in folders)
 
 
 def keep_previous(
     records: list[FileRecord], dest_root: Path, parent_root: Path
 ) -> list[FileRecord]:
-    """Carry over the last readable version of files that cannot be read now.
+    """Carry over the last version of files that cannot be read or stored now.
 
     Return the files for which this was not possible.
     """
     missing: list[FileRecord] = []
-    opened: dict[Path, os.stat_result] = {}
-    for record in records:
-        parent_file = parent_root / record.path
-        target = dest_root / record.path
-        folders = target.parents[: len(target.parts) - len(dest_root.parts) - 1]
-        try:
-            if any(folder.is_symlink() for folder in folders):
-                missing.append(record)  # a link to another place has replaced its folder
-                continue
-            if target.is_dir() and not target.is_symlink():
-                missing.append(record)  # a folder has replaced the file
-                continue
-            if os.path.lexists(target):
-                continue
-            _open_folder(target.parent, opened)
-            if stat.S_ISLNK(record.mode) and parent_file.is_symlink():
-                copy_one(parent_file, target)
-            elif snapshot_has(record, parent_file) or (
-                record.sha256 and hash_file(parent_file) == record.sha256
-            ):
-                hardlink_or_copy(parent_file, target)
-            else:
+    with writable_folders() as open_folder:
+        for record in records:
+            parent_file = parent_root / record.path
+            target = dest_root / record.path
+            try:
+                if is_behind_link(target, dest_root):
+                    missing.append(record)
+                    continue
+                if target.is_dir() and not target.is_symlink():
+                    missing.append(record)  # a folder has replaced the file
+                    continue
+                if os.path.lexists(target):
+                    continue
+                open_folder(target.parent)
+                if stat.S_ISLNK(record.mode) and parent_file.is_symlink():
+                    copy_one(parent_file, target)
+                elif snapshot_has(record, parent_file) or (
+                    record.sha256 and hash_file(parent_file) == record.sha256
+                ):
+                    hardlink_or_copy(parent_file, target)
+                else:
+                    missing.append(record)
+            except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
+                log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
                 missing.append(record)
-        except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
-            log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
-            missing.append(record)
-    for folder, found in opened.items():
-        with contextlib.suppress(OSError):
-            os.utime(folder, ns=(found.st_atime_ns, found.st_mtime_ns))
-            folder.chmod(stat.S_IMODE(found.st_mode))
     return missing
 
 
-def store_folders(folders: list[FolderRecord], dest_root: Path) -> None:
+def store_folders(folders: list[FolderRecord], dest_root: Path) -> list[str]:
     """Create all ``folders`` in a snapshot, and set their permissions and dates.
 
     The owner always keeps access, because later backups have to read the
-    snapshot and delete it one day.
+    snapshot and delete it one day. Return the paths that the drive does not allow.
     """
-    by_path = sorted(folders, key=lambda folder: folder.path)
-    for folder in by_path:
-        with contextlib.suppress(FileExistsError, NotADirectoryError):
-            (dest_root / folder.path).mkdir(parents=True, exist_ok=True)
+    by_path: list[FolderRecord] = []
+    refused: list[str] = []
+    for folder in sorted(folders, key=lambda folder: folder.path):
+        try:
+            with contextlib.suppress(FileExistsError, NotADirectoryError):
+                (dest_root / folder.path).mkdir(parents=True, exist_ok=True)
+            by_path.append(folder)
+        except OSError as exc:
+            if _is_drive_problem(exc, dest_root):
+                raise
+            refused.append(folder.path)
     for folder in reversed(by_path):  # a folder comes after its content
         target = dest_root / folder.path
         if target.is_symlink() or not target.is_dir():
@@ -200,6 +251,7 @@ def store_folders(folders: list[FolderRecord], dest_root: Path) -> None:
             target.chmod(stat.S_IMODE(folder.mode) & 0o1777 | 0o700)
         except (OSError, OverflowError):
             log.debug("cannot set the details of %s", target, exc_info=True)
+    return refused
 
 
 def _is_special(path: str) -> bool:

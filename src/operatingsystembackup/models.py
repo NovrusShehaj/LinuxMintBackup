@@ -134,6 +134,10 @@ class MissedFiles:
 
     gone: list[InventoryItem] = field(default_factory=list)
     unreadable: list[InventoryItem] = field(default_factory=list)
+    # The drive does not allow their name, size or type.
+    unstorable: list[InventoryItem] = field(default_factory=list)
+    # The numbers of the errors for them. The drive still worked after the first of each.
+    refused_with: set[int | None] = field(default_factory=set)
 
 
 @dataclass

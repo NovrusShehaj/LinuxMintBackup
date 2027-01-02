@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -9,12 +10,17 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from operatingsystembackup.copy_backend import snapshot_has
+from operatingsystembackup.copy_backend import (
+    is_behind_link,
+    snapshot_has,
+    store,
+    writable_folders,
+)
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
-from operatingsystembackup.fsutil import allow_reading_all, resolve_path
+from operatingsystembackup.fsutil import allow_reading_all, resolve_path, short_list
 from operatingsystembackup.models import InventoryItem, MissedFiles
 from operatingsystembackup.process import run, which
-from operatingsystembackup.sources import means_gone, note_missed, source_subdirs
+from operatingsystembackup.sources import note_missed, source_subdirs
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -139,7 +145,10 @@ def run_rsync(
         return
     stderr = (result.stderr or result.stdout or "").strip()
     if allow_partial and result.returncode in {23, 24}:
-        log.warning("rsync partial transfer (code %s); unreadable files skipped: %s", result.returncode, stderr)
+        # There can be a line for each file, and the backup shows its own warnings.
+        lines = short_list(stderr.splitlines(), shown=3)
+        log.warning("rsync could not store everything (code %s): %s", result.returncode, lines)
+        log.debug("all messages of rsync: %s", stderr)
         return
     if result.returncode in {23, 24}:
         raise PartialBackupError(f"rsync partial transfer (code {result.returncode}): {stderr}")
@@ -169,27 +178,34 @@ def store_new_permissions(touched: list[InventoryItem], snapshot: Path) -> None:
 
 
 def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
-    """Return the files that rsync did not store because they changed during the backup."""
+    """Store the files that rsync missed, and return those for which this is not possible.
+
+    Files can change during the backup, and the drive can refuse some of them.
+    """
     missed = MissedFiles()
-    for item in items:
-        stored = snapshot / item.relpath
-        try:
-            is_stored = not stat.S_ISDIR(stored.lstat().st_mode)
-        except OSError as exc:
-            if not means_gone(exc):
-                raise
-            is_stored = False
-        if is_stored:
-            if item.status == "changed" and not snapshot_has(item, stored):
-                # openrsync leaves the last version there if it cannot read the file.
-                problem = MissedFiles()
-                note_missed(item, problem)
-                missed.unreadable.extend(problem.unreadable)
-            continue
-        if not note_missed(item, missed):
-            # It came back after rsync had passed it, or rsync could not list its folder.
-            # It is not deleted, so the last version is kept until the next backup.
-            missed.unreadable.append(item)
+    with writable_folders() as open_folder:
+        for item in items:
+            stored = snapshot / item.relpath
+            try:
+                is_stored = not stat.S_ISDIR(stored.lstat().st_mode)
+            except OSError:
+                is_stored = False
+            if is_stored:
+                if item.status == "changed" and not snapshot_has(item, stored):
+                    # openrsync leaves the last version there if it cannot read the file.
+                    problem = MissedFiles()
+                    note_missed(item, problem)
+                    missed.unreadable.extend(problem.unreadable)
+            elif note_missed(item, missed):
+                pass
+            elif is_behind_link(stored, snapshot):
+                missed.gone.append(item)
+            elif item.is_special:
+                missed.unstorable.append(item)
+            else:
+                with contextlib.suppress(OSError):
+                    open_folder(stored.parent)
+                store(item, snapshot, missed)
     return missed
 
 

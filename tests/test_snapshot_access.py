@@ -161,7 +161,7 @@ def test_last_version_is_linked_if_a_file_cannot_be_compared(drive, monkeypatch)
 
 
 @needs_rsync
-def test_last_version_is_kept_if_a_file_comes_back_after_rsync(tmp_path, monkeypatch):
+def test_file_that_comes_back_after_rsync_is_stored(tmp_path, monkeypatch):
     drive = _Drive(tmp_path, monkeypatch, use_rsync=True)
     (drive.source / "a").write_text("new version", encoding="utf-8")
 
@@ -174,10 +174,9 @@ def test_last_version_is_kept_if_a_file_comes_back_after_rsync(tmp_path, monkeyp
         patch.setattr(backup_engine, "sync_sources", sync_without_file)
         result = drive.run()
 
-    assert result.counts["deleted"] == 0
-    assert any(str(drive.source / "a") in warning for warning in result.warnings)
-    assert drive.restored(result) == drive.files
-    assert drive.restored(drive.run()) == {**drive.files, "a": "new version"}
+    assert (result.counts["changed"], result.counts["deleted"]) == (1, 0)
+    assert not any(str(drive.source / "a") in warning for warning in result.warnings)
+    assert drive.restored(result) == {**drive.files, "a": "new version"}
 
 
 @normal_user_only
