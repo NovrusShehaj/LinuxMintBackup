@@ -175,6 +175,25 @@ def test_file_that_becomes_unreadable_keeps_its_last_version(backups, source):
 @pytest.mark.skipif(
     os.name == "nt" or os.geteuid() == 0, reason="root can read every file"
 )
+def test_old_version_in_an_rsync_snapshot_is_recognized(source, tmp_path):
+    items, _skipped = walk_inventory([source], [])
+    snapshot = tmp_path / "snapshot"
+    shutil.copytree(source, snapshot / "extra" / "data")
+    devices = set(source_devices([source]).values())
+    for item in items:
+        item.status = "changed"
+    assert find_missed(items, snapshot, devices).unreadable == []
+    # The rsync of macOS starts with a copy of the last version, and keeps it on an error.
+    (snapshot / "extra" / "data" / "temp.txt").write_text("the last version", encoding="utf-8")
+    assert find_missed(items, snapshot, devices).unreadable == []
+    (source / "temp.txt").chmod(0)
+    missed = find_missed(items, snapshot, devices)
+    assert [item.relpath for item in missed.unreadable] == ["extra/data/temp.txt"]
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="root can read every file"
+)
 def test_unreadable_file_without_a_last_version_is_not_listed(source, tmp_path, monkeypatch):
     backups = Backups("copy", source, tmp_path, monkeypatch)
     first = backups.run()

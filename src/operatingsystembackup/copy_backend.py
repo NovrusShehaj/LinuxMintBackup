@@ -62,8 +62,8 @@ def hardlink_or_copy(src: Path, dest: Path) -> None:
         copy_one(src, dest)
 
 
-def _snapshot_has(item: InventoryItem | FileRecord, parent_file: Path) -> bool:
-    """Return whether the parent snapshot really holds this version of the file.
+def snapshot_has(item: InventoryItem | FileRecord, parent_file: Path) -> bool:
+    """Return whether a snapshot really holds this version of the file.
 
     The manifest is not enough. Older versions could store two files at the same
     path, and the snapshot can then hold the other one.
@@ -108,7 +108,7 @@ def materialize(
     for item in diff.unchanged:
         parent_file = parent_root / item.relpath
         target = dest_root / item.relpath
-        if not item.is_symlink and _snapshot_has(item, parent_file):
+        if not item.is_symlink and snapshot_has(item, parent_file):
             hardlink_or_copy(parent_file, target)
         else:
             _store(item, target, missed)
@@ -133,7 +133,7 @@ def keep_previous(
                 continue
             elif stat.S_ISLNK(record.mode) and parent_file.is_symlink():
                 copy_one(parent_file, target)
-            elif _snapshot_has(record, parent_file) or (
+            elif snapshot_has(record, parent_file) or (
                 record.sha256 and hash_file(parent_file) == record.sha256
             ):
                 hardlink_or_copy(parent_file, target)

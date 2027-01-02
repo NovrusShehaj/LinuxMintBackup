@@ -7,6 +7,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from operatingsystembackup.copy_backend import snapshot_has
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
 from operatingsystembackup.models import InventoryItem, MissedFiles
 from operatingsystembackup.process import run, which
@@ -150,12 +151,20 @@ def find_missed(
     """
     missed = MissedFiles()
     for item in items:
+        stored = snapshot / item.relpath
         try:
-            if not stat.S_ISDIR((snapshot / item.relpath).lstat().st_mode):
-                continue
+            is_stored = not stat.S_ISDIR(stored.lstat().st_mode)
         except OSError as exc:
             if not means_gone(exc):
                 raise
+            is_stored = False
+        if is_stored:
+            if item.status == "changed" and not snapshot_has(item, stored):
+                # openrsync leaves the last version there if it cannot read the file.
+                problem = MissedFiles()
+                note_missed(item, problem)
+                missed.unreadable.extend(problem.unreadable)
+            continue
         if note_missed(item, missed):
             continue
         try:
