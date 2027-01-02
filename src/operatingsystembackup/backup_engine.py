@@ -144,7 +144,7 @@ def run_backup(
     )
     dest_path = request.destination
     if dest_path is not None:
-        excludes = merge_excludes(excludes, [str(dest_path)], None)
+        excludes = merge_excludes(excludes, [str(resolve_path(dest_path))], None)
         refuse_destination_loop(dest_path, requested_sources)
 
     sources, skipped_sources = discover_sources(requested_sources, strict=request.strict_sources)
@@ -161,7 +161,7 @@ def run_backup(
     if request.destination_type == "zip-home":
         dest.platform = getattr(adapter, "family_id", None) or (detection.os_name if detection else "unknown")
         dest.distro = getattr(adapter, "distro_id", None) or "unknown"
-        excludes = merge_excludes(excludes, [str(dest.directory)], None)
+        excludes = merge_excludes(excludes, [str(resolve_path(dest.directory))], None)
 
     report = dest.validate()
     for item in report.warnings:
