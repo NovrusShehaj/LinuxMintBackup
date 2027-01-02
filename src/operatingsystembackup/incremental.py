@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import secrets
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -112,7 +113,36 @@ def parent_file_index(parent: ManifestSummary | None, opener) -> dict[str, FileR
     if parent is None:
         return {}
     chain = load_parent_chain(parent.backup_id, opener)
+    _require_clear_names(chain)
     return reconstruct_inventory(chain)
+
+
+def _require_clear_names(chain: list[Manifest]) -> None:
+    """Raise ``IncompatibleManifestError`` if two files of a backup have the same place.
+
+    Older versions replaced each backslash in a name, so the file ``end\\`` is listed
+    as ``end/``. To delete it would also delete the file ``end``.
+    """
+    if not _has_clash({record.path for manifest in chain for record in manifest.files}):
+        return
+    # This can also be a file that was replaced by a folder in a later backup.
+    for end in range(1, len(chain) + 1):
+        if _has_clash(reconstruct_inventory(chain[:end])):
+            raise IncompatibleManifestError(
+                "an older version saved a wrong name for a file with a backslash"
+            )
+
+
+def _has_clash(paths: Collection[str]) -> bool:
+    """Return whether two files, or a file and a folder, have the same place in a restore."""
+    places = {
+        "/".join(name for name in path.split("/") if name not in {"", "."}) for path in paths
+    }
+    folders: set[str] = set()
+    for place in places:
+        while (place := place.rpartition("/")[0]) and place not in folders:
+            folders.add(place)
+    return len(places) < len(paths) or not places.isdisjoint(folders)
 
 
 def _content_hash(item: InventoryItem) -> str | None:

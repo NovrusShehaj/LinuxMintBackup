@@ -300,8 +300,13 @@ def read_zip_files(archive: Path) -> list[FileRecord]:
 
 
 def validate_arcname(name: str) -> str:
-    raw = name.replace("\\", "/")
-    if raw.startswith("/") or raw.startswith("\\") or (len(raw) >= 2 and raw[1] == ":"):
+    """Return the name of a file in a ZIP, and refuse names that lead out of a folder.
+
+    Only Windows uses a backslash to separate folders. On other systems it is a
+    normal character, for example in ``dev-disk\\x2duuid.swap``.
+    """
+    raw = name.replace("\\", "/") if os.name == "nt" else name
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
         raise ArchiveError(f"refusing absolute archive member {name!r}")
     parts = [part for part in raw.split("/") if part not in {"", "."}]
     if ".." in parts:
