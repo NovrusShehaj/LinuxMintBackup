@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from operatingsystembackup.copy_backend import snapshot_has
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
+from operatingsystembackup.fsutil import resolve_path
+from operatingsystembackup.models import InventoryItem, MissedFiles
 from operatingsystembackup.process import run, which
-from operatingsystembackup.sources import classify_source
+from operatingsystembackup.sources import means_gone, note_missed, source_subdirs
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -123,15 +129,12 @@ def build_command(
     return cmd
 
 
-def dest_subdir_for_source(snapshot: Path, source: Path, *, home: Path | None = None) -> tuple[str, Path]:
-    prefix, _root = classify_source(source, home=home)
-    return prefix, snapshot / prefix
-
-
-def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
+def run_rsync(
+    cmd: list[str], *, allow_partial: bool = True, stdin: bytes | None = None
+) -> None:
     log.info("OperatingSystemBackup: running %s", cmd[0])
     log.info("%s", " ".join(cmd))
-    result = run(cmd)
+    result = run(cmd, stdin=stdin)
     if result.returncode == 0:
         return
     stderr = (result.stderr or result.stdout or "").strip()
@@ -143,6 +146,66 @@ def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
     raise OSBackupError(f"rsync exited {result.returncode}: {stderr}")
 
 
+def store_new_permissions(touched: list[InventoryItem], snapshot: Path) -> None:
+    """Store files again if rsync kept their old permissions.
+
+    If only the permissions changed, openrsync makes a hardlink to the last
+    snapshot. Setting them there would also change that older snapshot.
+    """
+    for item in touched:
+        stored = snapshot / item.relpath
+        try:
+            found = stored.lstat()
+        except OSError:
+            continue  # find_missed reports it
+        if (
+            stat.S_ISREG(found.st_mode)
+            and found.st_nlink > 1
+            and stat.S_IMODE(found.st_mode) != stat.S_IMODE(item.mode)
+        ):
+            stored.unlink()
+            cmd = build_command(item.abs_path, stored.parent, [])
+            run_rsync([part for part in cmd if part != "--delete"])
+
+
+def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
+    """Return the files that rsync did not store because they changed during the backup."""
+    missed = MissedFiles()
+    for item in items:
+        stored = snapshot / item.relpath
+        try:
+            is_stored = not stat.S_ISDIR(stored.lstat().st_mode)
+        except OSError as exc:
+            if not means_gone(exc):
+                raise
+            is_stored = False
+        if is_stored:
+            if item.status == "changed" and not snapshot_has(item, stored):
+                # openrsync leaves the last version there if it cannot read the file.
+                problem = MissedFiles()
+                note_missed(item, problem)
+                missed.unreadable.extend(problem.unreadable)
+            continue
+        if not note_missed(item, missed):
+            # It came back after rsync had passed it, so the next backup stores it.
+            missed.gone.append(item)
+    return missed
+
+
+def exact_excludes(excluded: list[Path], source: Path) -> bytes:
+    """Return the patterns that make rsync leave out exactly the ``excluded`` paths of ``source``."""
+    root = resolve_path(source)
+    patterns: list[bytes] = []
+    for path in dict.fromkeys(excluded):
+        if path.is_relative_to(root):
+            pattern = "/" + path.relative_to(root).as_posix()
+            if any(ch in pattern for ch in "*?["):
+                # Without a wildcard, rsync reads a backslash as part of the name.
+                pattern = re.sub(r"([\\*?\[])", r"\\\1", pattern)
+            patterns.append(os.fsencode(pattern) + b"\0")
+    return b"".join(patterns)
+
+
 def sync_sources(
     sources: list[Path],
     snapshot: Path,
@@ -152,19 +215,28 @@ def sync_sources(
     dry_run: bool = False,
     caps: RsyncCapabilities | None = None,
     home: Path | None = None,
+    excluded: list[Path] | None = None,
 ) -> list[list[str]]:
-    """Rsync each source into snapshot/<prefix>/. Omits --link-dest when parent is missing."""
+    """Rsync each source into its own folder. Omits --link-dest when parent is missing.
+
+    Every source needs its own folder, because --delete removes what another
+    source has already copied there. The paths in ``excluded`` are not copied
+    either, because rsync reads some excludes in another way than the file list.
+    """
     caps = caps or probe()
     commands: list[list[str]] = []
     used_xattrs = bool(caps.xattrs)
-    for source in sources:
-        prefix, dest_dir = dest_subdir_for_source(snapshot, source, home=home)
+    for source, subdir in zip(sources, source_subdirs(sources, home=home)):
+        dest_dir = snapshot / subdir
         dest_dir.mkdir(parents=True, exist_ok=True)
         link = None
         if parent_snapshot is not None:
-            candidate = parent_snapshot / prefix
+            candidate = parent_snapshot / subdir
             if candidate.is_dir() and caps.link_dest:
                 link = candidate
+        # There can be too many paths for a command line, so rsync reads them from stdin.
+        exact = exact_excludes(excluded or [], source) or None
+        exact_args = ["--from0", "--exclude-from=-"] if exact else []
         cmd = build_command(
             source,
             dest_dir,
@@ -172,13 +244,14 @@ def sync_sources(
             link_dest=link,
             dry_run=dry_run,
             caps=caps,
+            extra_args=exact_args,
         )
         commands.append(cmd)
         if dry_run:
             log.info("would run: %s", " ".join(cmd))
             continue
         try:
-            run_rsync(cmd, allow_partial=True)
+            run_rsync(cmd, allow_partial=True, stdin=exact)
         except OSBackupError:
             if used_xattrs and "-X" in cmd:
                 log.warning("rsync -X failed; retrying without xattrs")
@@ -190,8 +263,9 @@ def sync_sources(
                     link_dest=link,
                     dry_run=dry_run,
                     caps=caps_no_x,
+                    extra_args=exact_args,
                 )
-                run_rsync(cmd, allow_partial=True)
+                run_rsync(cmd, allow_partial=True, stdin=exact)
             else:
                 raise
     return commands

@@ -14,7 +14,18 @@ def expand_path(value: Path | str) -> Path:
 
 
 def resolve_path(value: Path | str) -> Path:
-    return expand_path(value).resolve(strict=False)
+    path = expand_path(value)
+    try:
+        return path.resolve(strict=False)
+    except RuntimeError:
+        # Before Python 3.13, resolve() fails for a symlink that leads back to itself.
+        return Path(os.path.realpath(path))
+
+
+def short_list(entries: list[Path] | list[str], *, shown: int = 8) -> str:
+    """Join ``entries`` for a message, and only count the rest of a long list."""
+    more = f" and {len(entries) - shown} more" if len(entries) > shown else ""
+    return ", ".join(str(entry) for entry in entries[:shown]) + more
 
 
 def is_relative_to(path: Path, parent: Path) -> bool:

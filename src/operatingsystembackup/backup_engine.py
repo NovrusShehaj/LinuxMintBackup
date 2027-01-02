@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from operatingsystembackup import __app_name__
-from operatingsystembackup.copy_backend import materialize as copy_materialize
+from operatingsystembackup.copy_backend import keep_previous, materialize as copy_materialize, store_folders
 from operatingsystembackup.destinations import get_destination
-from operatingsystembackup.destinations.zip_home import pack_zip, write_manifest_sidecar
+from operatingsystembackup.destinations.zip_home import pack_zip, split_packable, write_manifest_sidecar
 from operatingsystembackup.detect import detect
 from operatingsystembackup.errors import (
     ArchiveError,
@@ -18,10 +18,13 @@ from operatingsystembackup.errors import (
     InsufficientSpaceError,
     OSBackupError,
 )
-from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop
+from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, resolve_path, short_list
 from operatingsystembackup.incremental import (
     apply_retention,
+    children_first,
     diff_against_parent,
+    leave_out_kept,
+    leave_out_missed,
     new_backup_id,
     parent_file_index,
     records_for_manifest,
@@ -29,11 +32,37 @@ from operatingsystembackup.incremental import (
     stamp_prefix,
     utc_now,
 )
-from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest
-from operatingsystembackup.models import BackupRequest, BackupResult, Manifest, PackageInventory
+from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest, summarize
+from operatingsystembackup.models import (
+    BackupRequest,
+    BackupResult,
+    FolderRecord,
+    InventoryItem,
+    Manifest,
+    ManifestSummary,
+    MissedFiles,
+    PackageInventory,
+    UnreadablePath,
+)
 from operatingsystembackup.platforms import get_adapter
-from operatingsystembackup.rsync_backend import build_command, dest_subdir_for_source, probe, sync_sources
-from operatingsystembackup.sources import discover_sources, estimate_bytes, merge_excludes, merge_source_lists, walk_inventory
+from operatingsystembackup.rsync_backend import (
+    build_command,
+    find_missed,
+    probe,
+    store_new_permissions,
+    sync_sources,
+)
+from operatingsystembackup.sources import (
+    discover_sources,
+    estimate_bytes,
+    excludes_for_rsync,
+    merge_excludes,
+    merge_source_lists,
+    require_same_devices,
+    source_devices,
+    source_subdirs,
+    walk_inventory,
+)
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -78,6 +107,15 @@ def _use_rsync(adapter) -> bool:
     return probe().available
 
 
+def _warn_about_paths(reason: str, paths: list[Path] | list[str]) -> str:
+    """Log one short warning for ``paths``, and return it."""
+    warning = f"{reason}: {short_list(paths)}"
+    log.warning("%s", warning)
+    for path in paths:
+        log.debug("not in this backup: %s", path)
+    return warning
+
+
 def run_backup(
     request: BackupRequest,
     cfg: dict[str, Any] | None = None,
@@ -107,7 +145,7 @@ def run_backup(
     )
     dest_path = request.destination
     if dest_path is not None:
-        excludes = merge_excludes(excludes, [str(dest_path)], None)
+        excludes = merge_excludes(excludes, [str(resolve_path(dest_path))], None)
         refuse_destination_loop(dest_path, requested_sources)
 
     sources, skipped_sources = discover_sources(requested_sources, strict=request.strict_sources)
@@ -124,7 +162,7 @@ def run_backup(
     if request.destination_type == "zip-home":
         dest.platform = getattr(adapter, "family_id", None) or (detection.os_name if detection else "unknown")
         dest.distro = getattr(adapter, "distro_id", None) or "unknown"
-        excludes = merge_excludes(excludes, [str(dest.directory)], None)
+        excludes = merge_excludes(excludes, [str(resolve_path(dest.directory))], None)
 
     report = dest.validate()
     for item in report.warnings:
@@ -133,12 +171,64 @@ def run_backup(
         log.info("%s", item)
     report.raise_if_failed()
 
+    devices = source_devices(sources)
+    is_drive = request.destination_type in {"internal", "external"}
+    use_rsync = is_drive and _use_rsync(adapter)
+    unreadable: list[UnreadablePath] = []
+    folders: list[FolderRecord] = []
+    excluded: list[Path] = []
+    emptied: list[Path] = []
+    mounted: list[Path] | None = [] if use_rsync and probe().one_file_system else None
     items, walk_skipped = walk_inventory(
         sources,
         excludes,
         dest=dest_path if dest_path is not None else getattr(dest, "directory", None),
+        unreadable=unreadable,
+        mounted=mounted,
+        folders=folders,
+        excluded=excluded if use_rsync else None,
+        emptied=emptied,
     )
+    file_warnings: list[str] = []
+    if emptied:
+        file_warnings.append(
+            _warn_about_paths(
+                f"all files of {len(emptied)} source(s) are left out because of an exclude. "
+                "Please check the excludes",
+                emptied,
+            )
+        )
+    if mounted:
+        own_sources = {resolve_path(source) for source in sources}
+        mounted = [folder for folder in mounted if resolve_path(folder) not in own_sources]
+    if mounted:
+        walk_skipped += len(mounted)
+        file_warnings.append(
+            _warn_about_paths(
+                f"skipped {len(mounted)} folder(s) on another drive or file system. "
+                "To back them up, add each one as its own source",
+                mounted,
+            )
+        )
+    # Leave out what the destination cannot store, so that the manifest is correct.
+    unstorable: list[InventoryItem] = []
+    if not is_drive:
+        items, unstorable = split_packable(items)
+        reason = "broken symlink(s) or special file(s) that a ZIP cannot store"
+    elif not use_rsync:
+        unstorable = [item for item in items if item.is_special]
+        items = [item for item in items if not item.is_special]
+        reason = "socket(s) or other special file(s) that cannot be copied"
+    if unstorable:
+        walk_skipped += len(unstorable)
+        file_warnings.append(
+            _warn_about_paths(
+                f"skipped {len(unstorable)} {reason}", [item.abs_path for item in unstorable]
+            )
+        )
     estimate = estimate_bytes(items)
+    if is_drive and not request.dry_run:
+        dest.finish_deletions()  # this can free the space that the backup needs
     space_path = dest_path
     if request.destination_type == "zip-home":
         space_path = dest.directory
@@ -174,14 +264,26 @@ def run_backup(
 
     kind = "full" if parent is None else "incremental"
     checksum_always = request.checksum_always or (cfg.get("incremental") or {}).get("checksum") == "always"
-    diff = diff_against_parent(items, parent_index, checksum_always=checksum_always)
-    if kind == "full":
-        from operatingsystembackup.models import DiffResult
+    diff = diff_against_parent(
+        items,
+        parent_index,
+        checksum_always=checksum_always,
+        unreadable=unreadable,
+    )
+    items = [*diff.added, *diff.changed, *diff.unchanged]
+    diff.skipped = walk_skipped + len(diff.unreadable) - len(unreadable)
 
-        for item in items:
-            item.status = "added"
-        diff = DiffResult(added=list(items), changed=[], deleted=[], unchanged=[], skipped=walk_skipped)
-    diff.skipped = walk_skipped
+    def warn_about_unreadable(paths: list[Path]) -> None:
+        if paths:
+            file_warnings.append(
+                _warn_about_paths(
+                    f"could not read {len(paths)} file(s) or folder(s), "
+                    "so this backup does not have their current version",
+                    paths,
+                )
+            )
+
+    warn_about_unreadable([entry.path for entry in diff.unreadable])
 
     backup_id = new_backup_id()
     moment = utc_now()
@@ -221,6 +323,18 @@ def run_backup(
         files=records_for_manifest(diff, kind=kind),
     )
 
+    def old_backups(history: list[ManifestSummary]) -> list[list[ManifestSummary]]:
+        inc = cfg.get("incremental") or {}
+        doomed = apply_retention(
+            history,
+            max_backups=int(inc.get("retention_max_backups") or 14),
+            max_days=inc.get("retention_max_days"),
+            now=moment,
+            independent=is_drive,
+        )
+        # The new backup looks old if the clock was set back.
+        return [[item for item in chain if item.backup_id != backup_id] for chain in doomed]
+
     if request.dry_run:
         planned = None
         if request.destination_type == "zip-home":
@@ -237,13 +351,18 @@ def run_backup(
             diff.counts["unchanged"],
             planned,
         )
-        if _use_rsync(adapter) and request.destination_type in {"internal", "external"}:
+        old_backups([*history, summarize(manifest, planned or Path())])  # only shows a message
+        if use_rsync:
             parent_snap = dest.locate(parent.backup_id) if parent else None
-            for source in sources:
-                prefix, dest_dir = dest_subdir_for_source(planned or Path("."), source)
-                link = (parent_snap / prefix) if parent_snap is not None else None
-                cmd = build_command(source, dest_dir, excludes, link_dest=link if link and link.is_dir() else None, dry_run=True)
+            for source, subdir in zip(sources, source_subdirs(sources)):
+                dest_dir = (planned or Path(".")) / subdir
+                link = (parent_snap / subdir) if parent_snap is not None else None
+                cmd = build_command(source, dest_dir, excludes_for_rsync(excludes), link_dest=link if link and link.is_dir() else None, dry_run=True)
                 log.info("would run: %s", " ".join(cmd))
+            if excluded:
+                log.info(
+                    "would also exclude %s path(s) exactly: %s", len(excluded), short_list(excluded)
+                )
         return BackupResult(
             backup_id=backup_id,
             kind=kind,
@@ -251,28 +370,46 @@ def run_backup(
             dry_run=True,
             counts=diff.counts,
             parent_id=manifest.parent_id,
-            warnings=list(packages.warnings),
+            warnings=[*file_warnings, *packages.warnings],
             skipped_sources=skipped_sources,
             package_warnings=list(packages.warnings),
         )
+
+    def leave_out(missed: MissedFiles) -> None:
+        """Correct the manifest before it is written, so that it only lists stored files."""
+        require_same_devices(devices)
+        if missed.gone:
+            log.info(
+                "%s file(s) were deleted during the backup: %s",
+                len(missed.gone),
+                short_list([item.abs_path for item in missed.gone]),
+            )
+        warn_about_unreadable([item.abs_path for item in missed.unreadable])
+        leave_out_missed(diff, missed, parent_index)
+        manifest.files = records_for_manifest(diff, kind=kind)
+        manifest.counts = diff.counts
 
     staging = dest.prepare_backup(backup_id, stamp=stamp)
     published: Path | None = None
     try:
         if request.destination_type in {"internal", "external"}:
             parent_snap = dest.locate(parent.backup_id) if parent else None
-            if _use_rsync(adapter):
+            if use_rsync:
                 try:
                     sync_sources(
                         sources,
                         staging.path,
-                        excludes,
+                        excludes_for_rsync(excludes),
                         parent_snapshot=parent_snap,
                         dry_run=False,
+                        excluded=excluded,
                     )
+                    store_new_permissions(diff.touched, staging.path)
+                    missed = find_missed(items, staging.path)
                 except OSBackupError as exc:
                     log.warning("rsync failed (%s); falling back to copy backend", exc)
-                    copy_materialize(
+                    use_rsync = False
+                    missed = copy_materialize(
                         items,
                         staging.path,
                         diff=diff,
@@ -280,13 +417,29 @@ def run_backup(
                         kind=kind,
                     )
             else:
-                copy_materialize(
+                missed = copy_materialize(
                     items,
                     staging.path,
                     diff=diff,
                     parent_root=parent_snap,
                     kind=kind,
                 )
+            leave_out(missed)
+            if parent_snap is not None:
+                missing = keep_previous(diff.kept, staging.path, parent_snap)
+                if missing:
+                    file_warnings.append(
+                        _warn_about_paths(
+                            f"could not keep the earlier version of {len(missing)} unreadable "
+                            "file(s). Older backups still have them",
+                            [record.path for record in missing],
+                        )
+                    )
+                    leave_out_kept(diff, missing)
+                    manifest.files = records_for_manifest(diff, kind=kind)
+                    manifest.counts = diff.counts
+            if not use_rsync:
+                store_folders(folders, staging.path)
             write_metadata(staging.path, packages)
             manifest.state = "complete"
             manifest.directory = str(staging.final_path or staging.path)
@@ -295,12 +448,13 @@ def run_backup(
             manifest.directory = str(published)
         elif request.destination_type == "zip-home":
             file_items = items if kind == "full" else [*diff.added, *diff.changed]
-            file_map = [(item.relpath, item.abs_path) for item in file_items]
             manifest.state = "complete"
             pack_zip(
                 staging.path,
-                file_map,
+                file_items,
                 manifest=manifest,
+                on_missed=leave_out,
+                folders=folders,
                 metadata=packages.files,
                 compression=dest.compression,
             )
@@ -309,13 +463,14 @@ def run_backup(
             write_manifest_sidecar(published, manifest)
         else:
             file_items = items if kind == "full" else [*diff.added, *diff.changed]
-            file_map = [(item.relpath, item.abs_path) for item in file_items]
             pack_name = "full.zip" if kind == "full" else "delta.zip"
             manifest.state = "complete"
             pack_zip(
                 staging.path / pack_name,
-                file_map,
+                file_items,
                 manifest=manifest,
+                on_missed=leave_out,
+                folders=folders,
                 metadata=packages.files,
             )
             dump_manifest(manifest, staging.path)
@@ -335,21 +490,20 @@ def run_backup(
         diff.counts["unchanged"],
     )
 
-    inc = cfg.get("incremental") or {}
     try:
-        doomed = apply_retention(
-            dest.list_history(),
-            max_backups=int(inc.get("retention_max_backups") or 14),
-            max_days=inc.get("retention_max_days"),
-            now=moment,
-        )
-        for chain in doomed:
-            for summary in chain:
-                if summary.backup_id == backup_id:
-                    continue
-                dest.delete_backup(summary.backup_id)
+        doomed = old_backups(dest.list_history())
+        if doomed and is_drive:
+            dest.prepare_deletion({item.backup_id for chain in doomed for item in chain})
     except (OSError, ArchiveError, OSBackupError) as exc:
         log.warning("retention skipped: %s", exc)
+        doomed = []
+    for chain in doomed:
+        for summary in children_first(chain):
+            try:
+                dest.delete_backup(summary.backup_id)
+            except (OSError, ArchiveError, OSBackupError) as exc:
+                log.warning("could not delete the old backup %s: %s", summary.backup_id, exc)
+                break
 
     return BackupResult(
         backup_id=backup_id,
@@ -358,7 +512,7 @@ def run_backup(
         dry_run=False,
         counts=diff.counts,
         parent_id=manifest.parent_id,
-        warnings=list(packages.warnings),
+        warnings=[*file_warnings, *packages.warnings],
         skipped_sources=skipped_sources,
         package_warnings=list(packages.warnings),
     )

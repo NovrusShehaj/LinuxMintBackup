@@ -35,6 +35,30 @@ def dump_manifest(manifest: Manifest, directory: Path) -> Path:
     return path
 
 
+def make_independent(chain: list[Manifest], files: list[FileRecord], directory: Path) -> None:
+    """Turn the last backup of ``chain`` into a full backup with the list ``files``.
+
+    Each file is replaced in one step. The list also keeps the deleted files, so
+    that it is correct together with the old and with the new manifest.
+    """
+    manifest = chain[-1]
+    deleted = [record for record in manifest.files if record.status == "deleted"]
+    jsonl = directory / FILES_JSONL_NAME
+    tmp = jsonl.with_name(jsonl.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        for record in [*files, *deleted]:
+            handle.write(json.dumps(record.to_json(), separators=(",", ":")) + "\n")
+    tmp.replace(jsonl)
+    payload = manifest.to_json()
+    payload.update(
+        kind="full",
+        parent_id=None,
+        counts={"added": len(files), "changed": 0, "deleted": 0, "unchanged": 0},
+        files=[],
+    )
+    write_json(directory / MANIFEST_NAME, payload)
+
+
 def load_files_jsonl(path: Path) -> list[FileRecord]:
     records: list[FileRecord] = []
     if not path.is_file():

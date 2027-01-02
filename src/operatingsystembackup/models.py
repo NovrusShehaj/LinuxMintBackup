@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -86,6 +87,53 @@ class InventoryItem:
     is_symlink: bool = False
     sha256: str | None = None
     status: FileStatus | None = None
+    # The file behind a symlink, if the backup stores its content instead of the link.
+    target: str | None = None
+
+    @property
+    def is_special(self) -> bool:
+        """Whether this is a socket, a named pipe or a device.
+
+        These have no content to copy, and reading a named pipe never ends.
+        """
+        return any(
+            check(self.mode)
+            for check in (stat.S_ISSOCK, stat.S_ISFIFO, stat.S_ISCHR, stat.S_ISBLK)
+        )
+
+
+@dataclass(frozen=True)
+class UnreadablePath:
+    """A file or folder that exists, but that the backup cannot read."""
+
+    path: Path
+    relpath: str
+
+
+@dataclass(frozen=True)
+class FolderRecord:
+    """A folder in a backup, which can also be empty."""
+
+    path: str
+    mode: int
+    mtime_ns: int
+
+    def to_json(self) -> dict[str, Any]:
+        return {"path": self.path, "mode": self.mode, "mtime_ns": self.mtime_ns}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> FolderRecord:
+        return cls(
+            path=str(data["path"]), mode=int(data["mode"]), mtime_ns=int(data["mtime_ns"])
+        )
+
+
+@dataclass
+class MissedFiles:
+    """Files that were there for the comparison, but could not be stored later."""
+
+    gone: list[InventoryItem] = field(default_factory=list)
+    unreadable: list[InventoryItem] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +144,7 @@ class FileRecord:
     mode: int
     sha256: str | None = None
     status: FileStatus | None = None
+    target: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -107,6 +156,8 @@ class FileRecord:
         }
         if self.sha256 is not None:
             data["sha256"] = self.sha256
+        if self.target is not None:
+            data["target"] = self.target
         return data
 
     @classmethod
@@ -118,6 +169,7 @@ class FileRecord:
             mode=int(data.get("mode", 0)),
             sha256=data.get("sha256"),
             status=data.get("status"),
+            target=data.get("target"),
         )
 
 
@@ -209,7 +261,11 @@ class DiffResult:
     changed: list[InventoryItem]
     deleted: list[FileRecord]
     unchanged: list[InventoryItem]
+    # The unchanged files with other permissions or another date than before.
+    touched: list[InventoryItem] = field(default_factory=list)
     skipped: int = 0
+    kept: list[FileRecord] = field(default_factory=list)
+    unreadable: list[UnreadablePath] = field(default_factory=list)
 
     @property
     def counts(self) -> dict[str, int]:

@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
+import stat
 from pathlib import Path
 
-from operatingsystembackup.models import DiffResult, InventoryItem
+from operatingsystembackup.errors import OSBackupError
+from operatingsystembackup.fsutil import short_list
+from operatingsystembackup.models import (
+    DiffResult,
+    FileRecord,
+    FolderRecord,
+    InventoryItem,
+    MissedFiles,
+)
+from operatingsystembackup.sources import hash_file, note_missed
 
 log = logging.getLogger("operatingsystembackup")
+
+# FAT stores modification times in steps of two seconds.
+_MTIME_TOLERANCE_NS = 2_000_000_000
 
 
 def _ensure_parent(path: Path) -> None:
@@ -29,6 +43,18 @@ def copy_one(src: Path, dest: Path) -> None:
     shutil.copy2(src, dest, follow_symlinks=False)
 
 
+def _store(item: InventoryItem, dest: Path, missed: MissedFiles) -> None:
+    """Copy ``item`` to ``dest``, or add it to ``missed`` if it is gone or unreadable."""
+    try:
+        copy_one(item.abs_path, dest)
+    except OSError:
+        if not note_missed(item, missed):
+            # The file is there, so this raises again if the destination has a problem.
+            copy_one(item.abs_path, dest)
+        elif os.path.lexists(dest):
+            dest.unlink()
+
+
 def hardlink_or_copy(src: Path, dest: Path) -> None:
     _ensure_parent(dest)
     if dest.exists() or dest.is_symlink():
@@ -43,6 +69,23 @@ def hardlink_or_copy(src: Path, dest: Path) -> None:
         copy_one(src, dest)
 
 
+def snapshot_has(item: InventoryItem | FileRecord, parent_file: Path) -> bool:
+    """Return whether a snapshot really holds this version of the file.
+
+    The manifest is not enough. Older versions could store two files at the same
+    path, and the snapshot can then hold the other one.
+    """
+    try:
+        found = parent_file.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(found.st_mode)
+        and found.st_size == item.size
+        and abs(found.st_mtime_ns - item.mtime_ns) <= _MTIME_TOLERANCE_NS
+    )
+
+
 def materialize(
     items: list[InventoryItem],
     dest_root: Path,
@@ -51,32 +94,105 @@ def materialize(
     parent_root: Path | None = None,
     kind: str = "full",
     dry_run: bool = False,
-) -> None:
-    """Build a complete snapshot tree at dest_root.
+) -> MissedFiles:
+    """Build a complete snapshot tree at dest_root, and return what is missing in it.
 
     Full copies every source file. Incremental copies added/changed files and
-    hardlinks unchanged files from parent_root when possible.
+    hardlinks unchanged files from parent_root when possible. Symlinks are always
+    created again, because macOS would hardlink the target instead of the link.
     """
+    missed = MissedFiles()
     if dry_run:
         log.info("copy backend dry-run: %s files", len(items))
-        return
+        return missed
     dest_root.mkdir(parents=True, exist_ok=True)
     if kind == "full" or diff is None or parent_root is None:
         for item in items:
-            copy_one(item.abs_path, dest_root / item.relpath)
-        return
+            _store(item, dest_root / item.relpath, missed)
+        return missed
     for item in [*diff.added, *diff.changed]:
-        copy_one(item.abs_path, dest_root / item.relpath)
+        _store(item, dest_root / item.relpath, missed)
+    # A hardlink would keep the old permissions.
+    touched = {item.relpath for item in diff.touched}
     for item in diff.unchanged:
         parent_file = parent_root / item.relpath
         target = dest_root / item.relpath
-        if parent_file.exists() or parent_file.is_symlink():
+        if (
+            not item.is_symlink
+            and item.relpath not in touched
+            and snapshot_has(item, parent_file)
+        ):
             hardlink_or_copy(parent_file, target)
         else:
-            copy_one(item.abs_path, target)
+            _store(item, target, missed)
+    return missed
+
+
+def keep_previous(
+    records: list[FileRecord], dest_root: Path, parent_root: Path
+) -> list[FileRecord]:
+    """Carry over the last readable version of files that cannot be read now.
+
+    Return the files for which this was not possible.
+    """
+    missing: list[FileRecord] = []
+    for record in records:
+        parent_file = parent_root / record.path
+        target = dest_root / record.path
+        try:
+            if target.is_dir() and not target.is_symlink():
+                missing.append(record)  # a folder has replaced the file
+            elif os.path.lexists(target):
+                continue
+            elif stat.S_ISLNK(record.mode) and parent_file.is_symlink():
+                copy_one(parent_file, target)
+            elif snapshot_has(record, parent_file) or (
+                record.sha256 and hash_file(parent_file) == record.sha256
+            ):
+                hardlink_or_copy(parent_file, target)
+            else:
+                missing.append(record)
+        except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
+            log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
+            missing.append(record)
+    return missing
+
+
+def store_folders(folders: list[FolderRecord], dest_root: Path) -> None:
+    """Create all ``folders`` in a snapshot, and set their permissions and dates.
+
+    The owner always keeps access, because later backups have to read the
+    snapshot and delete it one day.
+    """
+    by_path = sorted(folders, key=lambda folder: folder.path)
+    for folder in by_path:
+        with contextlib.suppress(FileExistsError, NotADirectoryError):
+            (dest_root / folder.path).mkdir(parents=True, exist_ok=True)
+    for folder in reversed(by_path):  # a folder comes after its content
+        target = dest_root / folder.path
+        if target.is_symlink() or not target.is_dir():
+            continue
+        try:
+            os.utime(target, ns=(folder.mtime_ns, folder.mtime_ns))
+            target.chmod(stat.S_IMODE(folder.mode) & 0o1777 | 0o700)
+        except (OSError, OverflowError):
+            log.debug("cannot set the details of %s", target, exc_info=True)
+
+
+def _is_special(path: str) -> bool:
+    try:
+        kind = stat.S_IFMT(os.lstat(path).st_mode)
+    except OSError:
+        return False
+    return kind not in {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}
 
 
 def copy_tree(src: Path, dest: Path, *, dry_run: bool = False) -> None:
+    """Copy a snapshot to ``dest``.
+
+    Sockets, named pipes and devices have no content, so they are skipped with a
+    warning. Raise ``OSBackupError`` after the copy if anything else is missing.
+    """
     if dry_run:
         log.info("would copy %s -> %s", src, dest)
         return
@@ -84,6 +200,35 @@ def copy_tree(src: Path, dest: Path, *, dry_run: bool = False) -> None:
     # Path.is_dir() follows symlinks, so a `latest` snapshot link copies as a tree
     # instead of restoring a single symlink named "latest".
     if src.is_dir():
-        shutil.copytree(src, dest, dirs_exist_ok=True, symlinks=True, ignore_dangling_symlinks=True)
+        special: list[str] = []
+
+        def skip_special(folder: str, names: list[str]) -> set[str]:
+            found = {name for name in names if _is_special(os.path.join(folder, name))}
+            special.extend(os.path.join(folder, name) for name in sorted(found))
+            return found
+
+        failed: list[str] = []
+        try:
+            shutil.copytree(
+                src,
+                dest,
+                dirs_exist_ok=True,
+                symlinks=True,
+                ignore=skip_special,
+                ignore_dangling_symlinks=True,
+            )
+        except shutil.Error as exc:
+            failed = [str(reason) for _source, _target, reason in exc.args[0]]
+        if special:
+            log.warning(
+                "skipped %s socket(s) or other special file(s) that cannot be restored: %s",
+                len(special),
+                short_list(special),
+            )
+        if failed:
+            raise OSBackupError(
+                f"the restore is not complete. {len(failed)} file(s) or folder(s) could not "
+                f"be copied, and everything else was restored to {dest}: {short_list(failed)}"
+            )
         return
     copy_one(src, dest / src.name)
