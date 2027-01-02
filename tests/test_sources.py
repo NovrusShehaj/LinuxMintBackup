@@ -33,4 +33,4 @@ def test_dest_excluded(tmp_path):
     dest.mkdir()
     nested = dest / "file"
     nested.write_text("x", encoding="utf-8")
-    assert ExcludeRules([], dest=dest).match(nested)
+    assert ExcludeRules([], dest=dest).match(nested, ("dest", "file"))

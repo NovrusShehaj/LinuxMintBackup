@@ -96,7 +96,7 @@ If stdin is a TTY and no local destination is configured, `osbackup backup` swit
 | `--dry-run` | Report planned id, parent, and added/changed/deleted counts; **does not write**. The rsync argv is logged when rsync would be used; it is not executed |
 | `--config PATH` | Config override |
 | `--source PATH` | Repeatable source override (replaces adapter/config sources) |
-| `--exclude PATH` | Repeatable extra exclude: a folder or file (`'~/Downloads'`), the end of a path in a source (`'docs/private'`, `'docs/*.tmp'`), or a pattern for names or full paths (`'*.tmp'`, `'~$*'`). With a `/` at the end (`'build/'`), only folders are excluded. Please use single quotes, so that the shell does not change it |
+| `--exclude PATH` | Repeatable extra exclude: a folder or file (`'~/Downloads'`), the end of a path in a source (`'docs/private'`, `'docs/*.tmp'`), or a pattern for names or full paths (`'*.tmp'`, `'~$*'`). With a `/` at the end (`'build/'`), only folders are excluded. A name without a `/` only counts below the source, so `media` does not exclude the source `/media/disk/photos`. Please use single quotes, so that the shell does not change it |
 | `--yes` | Skip confirmation |
 | `--verbose` / `--quiet` | Logging |
 | `--strict-sources` | Fail if any requested source is missing |
@@ -123,6 +123,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Files and folders that cannot be read, for example without `sudo`, do not stop the backup. They are skipped with a warning, and the last version that could be read is kept if an earlier backup in the chain has one.
 - Files that are deleted while a backup is running are left out of it. If a whole source is moved or disconnected, for example an external drive, the backup stops with an error and is not saved, because all files would look deleted otherwise.
 - rsync stays on the file system of each source. A folder inside a source where another drive or a network share is mounted is skipped with a warning. To back it up, add it as its own source next to the others. To hide the warning, exclude the folder. ZIP, cloud and copy backups include mounted folders.
+- If the excludes leave out all files of a source, for example because its full path is excluded, the backup shows a warning. Incremental backups treat these files as deleted, and older backups still have them.
 - Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted, and only listed if their permissions or date changed. Full backups list every file (via `files.jsonl`).
 - Retention keeps the newest `incremental.retention_max_backups` backups (default 14) and deletes older ones after each backup. With `retention_max_days`, backups that are older than this are also deleted. The newest backup always stays, and the destination root is never deleted. To keep more backups, please set a higher number before the next backup. `backup --dry-run` shows how many old backups would be deleted.
 - Each snapshot on a drive has all of its files, so old snapshots are deleted one by one. A ZIP or cloud backup needs all earlier backups of its **chain** (a full backup and the incrementals after it), so a chain is only deleted as a whole, when there are enough newer backups. Until you start a new chain with `--full`, all ZIP and cloud backups are kept.
