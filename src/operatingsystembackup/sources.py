@@ -12,6 +12,7 @@ import stat
 import unicodedata
 from collections import defaultdict
 from contextlib import suppress
+from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -261,9 +262,10 @@ class ExcludeRules:
                     for end in range(2, len(place) + 1)
                     for folder in [source.joinpath(*place[1:end])]
                 )
-        return self.covers(resolved) or any(
-            self._match_name(part) for part in resolved.parts[1:]
-        )
+        # The target is not in a source. ZIP backups store the file behind the link,
+        # so its folders count, but not the ones that a source is also in.
+        shared = max([1, *(_shared_parts(source, resolved) for source in self._sources)])
+        return self.covers(resolved) or any(map(self._match_name, resolved.parts[shared:]))
 
     def rsync_excludes(self, name: str) -> bool:
         """Return whether rsync excludes each file and folder with this name by itself."""
@@ -273,6 +275,11 @@ class ExcludeRules:
     def _match_name(self, name: str) -> bool:
         name = os.path.normcase(name)
         return any(pattern.match(name) for pattern in self._names)
+
+
+def _shared_parts(one: Path, two: Path) -> int:
+    """Return how many folders at the start of both paths are the same."""
+    return len(list(takewhile(lambda pair: pair[0] == pair[1], zip(one.parts, two.parts))))
 
 
 class _PathEnd:

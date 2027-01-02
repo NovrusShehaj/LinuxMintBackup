@@ -289,7 +289,11 @@ def test_warning_if_a_whole_source_is_left_out(backup):
 
 @pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")
 def test_link_to_another_place(photos, tmp_path):
-    """The names in the path of a target only count if they are not a part of the source path."""
+    """The names in the path of a target only count if they are not a part of the source path.
+
+    The file behind a link is stored in ZIP backups, so an excluded folder like
+    ``private`` must still leave the link out.
+    """
     (tmp_path / "private").mkdir()
     (tmp_path / "private" / "file").write_text("x", encoding="utf-8")
     os.symlink(tmp_path / "private" / "file", photos / "outside")
@@ -299,6 +303,10 @@ def test_link_to_another_place(photos, tmp_path):
     assert _listed(photos, "private")[0] == PHOTOS | {"inside"}
     assert _listed(photos, "photos")[0] == PHOTOS | {"inside", "outside"}
     assert _listed(photos, "?")[0] == PHOTOS | {"inside", "outside"}
+    assert _listed(photos, tmp_path.name)[0] == PHOTOS | {"inside", "outside"}
+    assert _listed(photos, str(tmp_path / "private"))[0] == PHOTOS | {"inside"}
+    # The folder "media" in the source is also excluded with a pattern for the full path.
+    assert _listed(photos, "*/media")[0] == PHOTOS - {"media/c.jpg"} | {"outside"}
 
 
 def test_source_can_be_in_an_excluded_folder(tmp_path):
