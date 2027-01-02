@@ -126,9 +126,14 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
 
 
 _SEPARATOR = re.compile(r"[/\\]" if os.name == "nt" else "/")
-# rsync also compares the name of each file with an exclude like this. It reads
-# all other excludes in its own way, for example a full path starts at the source.
-_SAME_FOR_RSYNC = re.compile(r"[^/\\\[\]?!+-][^/\\\[\]?]*")
+# Only excludes like this mean the same for rsync. For example, it reads a full
+# path as a path in the source, "- a" as "a", and "!" as "forget all excludes".
+_SAME_FOR_RSYNC = re.compile(r"(?!.*\*\*)[^/\\\[\]?!+#;-][^\\\[\]?]*", re.DOTALL)
+
+
+def excludes_for_rsync(excludes: list[str]) -> list[str]:
+    """Return the excludes that rsync can use. ``walk_inventory`` lists the paths for the others."""
+    return [pattern for pattern in excludes if _SAME_FOR_RSYNC.fullmatch(pattern)]
 
 
 def expand_excludes(excludes: list[str]) -> list[str]:

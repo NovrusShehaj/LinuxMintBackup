@@ -55,6 +55,7 @@ from operatingsystembackup.rsync_backend import (
 from operatingsystembackup.sources import (
     discover_sources,
     estimate_bytes,
+    excludes_for_rsync,
     merge_excludes,
     merge_source_lists,
     require_same_devices,
@@ -346,7 +347,7 @@ def run_backup(
             for source, subdir in zip(sources, source_subdirs(sources)):
                 dest_dir = (planned or Path(".")) / subdir
                 link = (parent_snap / subdir) if parent_snap is not None else None
-                cmd = build_command(source, dest_dir, excludes, link_dest=link if link and link.is_dir() else None, dry_run=True)
+                cmd = build_command(source, dest_dir, excludes_for_rsync(excludes), link_dest=link if link and link.is_dir() else None, dry_run=True)
                 log.info("would run: %s", " ".join(cmd))
             if excluded:
                 log.info(
@@ -388,7 +389,7 @@ def run_backup(
                     sync_sources(
                         sources,
                         staging.path,
-                        excludes,
+                        excludes_for_rsync(excludes),
                         parent_snapshot=parent_snap,
                         dry_run=False,
                         excluded=excluded,
