@@ -141,14 +141,8 @@ def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
     raise OSBackupError(f"rsync exited {result.returncode}: {stderr}")
 
 
-def find_missed(
-    items: list[InventoryItem], snapshot: Path, devices: set[int | None]
-) -> MissedFiles:
-    """Return the files that rsync did not store because they changed during the backup.
-
-    ``devices`` holds the file systems of the sources, because rsync does not
-    enter others.
-    """
+def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
+    """Return the files that rsync did not store because they changed during the backup."""
     missed = MissedFiles()
     for item in items:
         stored = snapshot / item.relpath
@@ -165,13 +159,8 @@ def find_missed(
                 note_missed(item, problem)
                 missed.unreadable.extend(problem.unreadable)
             continue
-        if note_missed(item, missed):
-            continue
-        try:
-            came_back = item.abs_path.lstat().st_dev in devices
-        except OSError:
-            came_back = True
-        if came_back:  # after rsync had passed it, so the next backup stores it
+        if not note_missed(item, missed):
+            # It came back after rsync had passed it, so the next backup stores it.
             missed.gone.append(item)
     return missed
 
