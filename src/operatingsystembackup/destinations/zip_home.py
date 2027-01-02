@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import stat
 import zipfile
 import zlib
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
 from operatingsystembackup.fsutil import dest_inside_source, ensure_dir, free_bytes, is_writable_dir, resolve_path
@@ -19,9 +22,11 @@ from operatingsystembackup.models import (
     InventoryItem,
     Manifest,
     ManifestSummary,
+    MissedFiles,
     StagingLocation,
     ValidationReport,
 )
+from operatingsystembackup.sources import note_missed
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -338,26 +343,54 @@ def _describe_target(item: InventoryItem) -> None:
         item.mode = int(found.st_mode)
 
 
+def _open_source(item: InventoryItem, missed: MissedFiles) -> BinaryIO | None:
+    """Open ``item``, or add it to ``missed`` if it is gone or unreadable."""
+    try:
+        if can_pack(item.abs_path):
+            return item.abs_path.open("rb")
+    except OSError:
+        pass
+    return None if note_missed(item, missed) else item.abs_path.open("rb")
+
+
 def pack_zip(
     zip_path: Path,
-    files: list[tuple[str, Path]],
+    items: list[InventoryItem],
     *,
     manifest: Manifest,
+    on_missed: Callable[[MissedFiles], None],
     metadata: dict[str, str] | None = None,
     compression: int = zipfile.ZIP_DEFLATED,
 ) -> None:
+    """Write ``items`` and the manifest to a ZIP.
+
+    ``on_missed`` gets the files that could not be stored, and can still correct
+    ``manifest``.
+    """
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     import json
 
-    slim = manifest.to_json()
-    slim["files"] = []
-    jsonl = "".join(json.dumps(record.to_json(), separators=(",", ":")) + "\n" for record in manifest.files)
+    missed = MissedFiles()
     try:
         with zipfile.ZipFile(zip_path, "w", compression=compression, allowZip64=True) as zf:
-            for arcname, source in sorted(files, key=lambda row: row[0]):
-                name = validate_arcname(arcname)
-                if source.is_symlink() or source.is_file():
-                    zf.write(source, arcname=name)
+            for item in sorted(items, key=lambda item: item.relpath):
+                name = validate_arcname(item.relpath)
+                source = _open_source(item, missed)
+                if source is None:
+                    continue
+                with source:
+                    # The open file still has its details if the path is deleted now.
+                    info = zipfile.ZipInfo.from_file(source.fileno(), name)  # type: ignore[arg-type]
+                    info.compress_type = compression
+                    with zf.open(info, "w") as packed:
+                        shutil.copyfileobj(source, packed)
+            on_missed(missed)
+            slim = manifest.to_json()
+            slim["files"] = []
+            jsonl = "".join(
+                json.dumps(record.to_json(), separators=(",", ":")) + "\n"
+                for record in manifest.files
+            )
             for name, content in sorted((metadata or {}).items()):
                 zf.writestr(validate_arcname(name), content)
             zf.writestr(MANIFEST_INNER_NAME, json.dumps(slim, indent=2) + "\n")

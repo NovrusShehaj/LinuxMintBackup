@@ -22,6 +22,8 @@ from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, sh
 from operatingsystembackup.incremental import (
     apply_retention,
     diff_against_parent,
+    leave_out_kept,
+    leave_out_missed,
     new_backup_id,
     parent_file_index,
     records_for_manifest,
@@ -35,16 +37,19 @@ from operatingsystembackup.models import (
     BackupResult,
     InventoryItem,
     Manifest,
+    MissedFiles,
     PackageInventory,
     UnreadablePath,
 )
 from operatingsystembackup.platforms import get_adapter
-from operatingsystembackup.rsync_backend import build_command, probe, sync_sources
+from operatingsystembackup.rsync_backend import build_command, find_missed, probe, sync_sources
 from operatingsystembackup.sources import (
     discover_sources,
     estimate_bytes,
     merge_excludes,
     merge_source_lists,
+    require_same_devices,
+    source_devices,
     source_subdirs,
     walk_inventory,
 )
@@ -92,7 +97,7 @@ def _use_rsync(adapter) -> bool:
     return probe().available
 
 
-def _warn_about_paths(reason: str, paths: list[Path]) -> str:
+def _warn_about_paths(reason: str, paths: list[Path] | list[str]) -> str:
     """Log one short warning for ``paths``, and return it."""
     warning = f"{reason}: {short_list(paths)}"
     log.warning("%s", warning)
@@ -156,6 +161,7 @@ def run_backup(
         log.info("%s", item)
     report.raise_if_failed()
 
+    devices = source_devices(sources)
     unreadable: list[UnreadablePath] = []
     items, walk_skipped = walk_inventory(
         sources,
@@ -225,14 +231,18 @@ def run_backup(
     )
     items = [*diff.added, *diff.changed, *diff.unchanged]
     diff.skipped = walk_skipped + len(diff.unreadable) - len(unreadable)
-    if diff.unreadable:
-        file_warnings.append(
-            _warn_about_paths(
-                f"could not read {len(diff.unreadable)} file(s) or folder(s), "
-                "so this backup does not have their current version",
-                [entry.path for entry in diff.unreadable],
+
+    def warn_about_unreadable(paths: list[Path]) -> None:
+        if paths:
+            file_warnings.append(
+                _warn_about_paths(
+                    f"could not read {len(paths)} file(s) or folder(s), "
+                    "so this backup does not have their current version",
+                    paths,
+                )
             )
-        )
+
+    warn_about_unreadable([entry.path for entry in diff.unreadable])
 
     backup_id = new_backup_id()
     moment = utc_now()
@@ -307,6 +317,20 @@ def run_backup(
             package_warnings=list(packages.warnings),
         )
 
+    def leave_out(missed: MissedFiles) -> None:
+        """Correct the manifest before it is written, so that it only lists stored files."""
+        require_same_devices(devices)
+        if missed.gone:
+            log.info(
+                "%s file(s) were deleted during the backup: %s",
+                len(missed.gone),
+                short_list([item.abs_path for item in missed.gone]),
+            )
+        warn_about_unreadable([item.abs_path for item in missed.unreadable])
+        leave_out_missed(diff, missed, parent_index)
+        manifest.files = records_for_manifest(diff, kind=kind)
+        manifest.counts = diff.counts
+
     staging = dest.prepare_backup(backup_id, stamp=stamp)
     published: Path | None = None
     try:
@@ -321,9 +345,10 @@ def run_backup(
                         parent_snapshot=parent_snap,
                         dry_run=False,
                     )
+                    missed = find_missed(items, staging.path, set(devices.values()))
                 except OSBackupError as exc:
                     log.warning("rsync failed (%s); falling back to copy backend", exc)
-                    copy_materialize(
+                    missed = copy_materialize(
                         items,
                         staging.path,
                         diff=diff,
@@ -331,13 +356,14 @@ def run_backup(
                         kind=kind,
                     )
             else:
-                copy_materialize(
+                missed = copy_materialize(
                     items,
                     staging.path,
                     diff=diff,
                     parent_root=parent_snap,
                     kind=kind,
                 )
+            leave_out(missed)
             if parent_snap is not None:
                 missing = keep_previous(diff.kept, staging.path, parent_snap)
                 if missing:
@@ -345,9 +371,12 @@ def run_backup(
                         _warn_about_paths(
                             f"could not keep the earlier version of {len(missing)} unreadable "
                             "file(s). Older backups still have them",
-                            [path.relative_to(staging.path) for path in missing],
+                            [record.path for record in missing],
                         )
                     )
+                    leave_out_kept(diff, missing)
+                    manifest.files = records_for_manifest(diff, kind=kind)
+                    manifest.counts = diff.counts
             write_metadata(staging.path, packages)
             manifest.state = "complete"
             manifest.directory = str(staging.final_path or staging.path)
@@ -356,12 +385,12 @@ def run_backup(
             manifest.directory = str(published)
         elif request.destination_type == "zip-home":
             file_items = items if kind == "full" else [*diff.added, *diff.changed]
-            file_map = [(item.relpath, item.abs_path) for item in file_items]
             manifest.state = "complete"
             pack_zip(
                 staging.path,
-                file_map,
+                file_items,
                 manifest=manifest,
+                on_missed=leave_out,
                 metadata=packages.files,
                 compression=dest.compression,
             )
@@ -370,13 +399,13 @@ def run_backup(
             write_manifest_sidecar(published, manifest)
         else:
             file_items = items if kind == "full" else [*diff.added, *diff.changed]
-            file_map = [(item.relpath, item.abs_path) for item in file_items]
             pack_name = "full.zip" if kind == "full" else "delta.zip"
             manifest.state = "complete"
             pack_zip(
                 staging.path / pack_name,
-                file_map,
+                file_items,
                 manifest=manifest,
+                on_missed=leave_out,
                 metadata=packages.files,
             )
             dump_manifest(manifest, staging.path)

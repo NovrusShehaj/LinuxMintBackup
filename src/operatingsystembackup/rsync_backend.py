@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from operatingsystembackup.copy_backend import snapshot_has
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
+from operatingsystembackup.models import InventoryItem, MissedFiles
 from operatingsystembackup.process import run, which
-from operatingsystembackup.sources import source_subdirs
+from operatingsystembackup.sources import means_gone, note_missed, source_subdirs
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -136,6 +139,41 @@ def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
     if result.returncode in {23, 24}:
         raise PartialBackupError(f"rsync partial transfer (code {result.returncode}): {stderr}")
     raise OSBackupError(f"rsync exited {result.returncode}: {stderr}")
+
+
+def find_missed(
+    items: list[InventoryItem], snapshot: Path, devices: set[int | None]
+) -> MissedFiles:
+    """Return the files that rsync did not store because they changed during the backup.
+
+    ``devices`` holds the file systems of the sources, because rsync does not
+    enter others.
+    """
+    missed = MissedFiles()
+    for item in items:
+        stored = snapshot / item.relpath
+        try:
+            is_stored = not stat.S_ISDIR(stored.lstat().st_mode)
+        except OSError as exc:
+            if not means_gone(exc):
+                raise
+            is_stored = False
+        if is_stored:
+            if item.status == "changed" and not snapshot_has(item, stored):
+                # openrsync leaves the last version there if it cannot read the file.
+                problem = MissedFiles()
+                note_missed(item, problem)
+                missed.unreadable.extend(problem.unreadable)
+            continue
+        if note_missed(item, missed):
+            continue
+        try:
+            came_back = item.abs_path.lstat().st_dev in devices
+        except OSError:
+            came_back = True
+        if came_back:  # after rsync had passed it, so the next backup stores it
+            missed.gone.append(item)
+    return missed
 
 
 def sync_sources(

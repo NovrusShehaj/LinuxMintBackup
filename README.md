@@ -120,6 +120,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Local Windows / rsync-unavailable: copy added/changed files; `os.link` unchanged files from the parent snapshot when the volume allows it.
 - ZIP and cloud: full pack, then delta packs plus parent ids. Restore replays the chain and honors deletions.
 - Files and folders that cannot be read, for example without `sudo`, do not stop the backup. They are skipped with a warning, and the last version that could be read is kept if an earlier backup in the chain has one.
+- Files that are deleted while a backup is running are left out of it. If a whole source is moved or disconnected, for example an external drive, the backup stops with an error and is not saved, because all files would look deleted otherwise.
 - Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted. Full backups list every file (via `files.jsonl`).
 - Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed.
 
