@@ -95,6 +95,18 @@ systemctl --user restart osbackup.timer
 Examples: `hourly`, `Mon..Fri 06:00`, `*-*-01 03:00:00` (monthly). See
 `man systemd.time`.
 
+## Update
+
+`pipx install .` makes a copy of the program. The timer keeps using this copy, so
+please install it again after each update of the clone:
+
+```bash
+git pull
+pipx install --force .
+```
+
+In a venv, run `pip install .` again instead.
+
 ## Uninstall
 
 ```bash
