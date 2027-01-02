@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import stat
+import time
 import zipfile
 import zlib
 from collections import Counter
@@ -353,6 +354,21 @@ def _open_source(item: InventoryItem, missed: MissedFiles) -> BinaryIO | None:
     return None if note_missed(item, missed) else item.abs_path.open("rb")
 
 
+def _zip_info(name: str, found: os.stat_result) -> zipfile.ZipInfo:
+    """Describe a file for a ZIP, which can only store dates from 1980 to 2107.
+
+    Other dates are replaced by the nearest possible one. The manifest keeps the
+    real date.
+    """
+    # Windows cannot convert dates before 1970.
+    date = time.localtime(min(max(found.st_mtime, 0), 2**33))[:6]
+    date = min(max(date, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
+    info = zipfile.ZipInfo(name, date)
+    info.external_attr = (found.st_mode & 0xFFFF) << 16
+    info.file_size = found.st_size
+    return info
+
+
 def pack_zip(
     zip_path: Path,
     items: list[InventoryItem],
@@ -380,7 +396,7 @@ def pack_zip(
                     continue
                 with source:
                     # The open file still has its details if the path is deleted now.
-                    info = zipfile.ZipInfo.from_file(source.fileno(), name)  # type: ignore[arg-type]
+                    info = _zip_info(name, os.fstat(source.fileno()))
                     info.compress_type = compression
                     with zf.open(info, "w") as packed:
                         shutil.copyfileobj(source, packed)
