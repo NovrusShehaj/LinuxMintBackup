@@ -116,6 +116,12 @@ def rsync(tmp_path, monkeypatch) -> Backup:
         ("Downloads/big", {"Downloads/big"}),
         ("Downloads/big/", set()),
         ("~t/", set()),
+        ("/docs", set()),
+        ("/docs/inner", set()),
+        ("/Downloads/", set()),
+        ("- docs", set()),
+        ("d**t", set()),
+        ("Down**", {"Downloads/big"}),
     ],
 )
 def test_exclude_is_left_out_of_the_backup(backup, exclude, expected):
@@ -144,6 +150,27 @@ def test_link_into_an_excluded_folder_is_left_out(rsync):
     result = rsync.run("~/Downloads")
     assert not os.path.lexists(result.destination / "home" / "docs" / "link")
     assert (result.destination / "home" / "docs" / "a.txt").is_file()
+
+
+@posix_only
+@pytest.mark.parametrize("name", ["!", "+ docs", "- docs", "#recycle", ";a", "-d", "[", "a**b"])
+def test_name_that_is_a_command_for_rsync(backup, name):
+    """These names have another meaning for rsync, which also changed the other excludes."""
+    backup.add(name)
+    backup.add(f"inner/{name}/file")
+    assert backup.left_out("Downloads", name) == {"Downloads/big", name, f"inner/{name}/file"}
+
+
+def test_file_that_was_missing_is_added_to_the_next_backup(rsync, monkeypatch):
+    """Earlier versions left out ``Downloads`` in the source for this exclude."""
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_engine, "excludes_for_rsync", list)
+        first = rsync.run("/Downloads")
+    assert not (first.destination / "home" / "Downloads").exists()
+    second = rsync.run("/Downloads")
+    assert second.kind == "incremental"
+    assert second.counts["added"] == 1
+    assert (second.destination / "home" / "Downloads" / "big").is_file()
 
 
 def test_end_of_a_path_is_excluded_in_every_folder(backup):
@@ -336,6 +363,8 @@ def test_dry_run_shows_the_exact_paths(rsync, monkeypatch):
         logger.setLevel(level)
     (message,) = [text for text in messages if "would also exclude" in text]
     assert re.search(r"1 path\(s\) exactly: \S+Downloads$", message)
+    (command,) = [text for text in messages if "would run" in text]
+    assert "Downloads" not in command
 
 
 def test_home_of_another_user(tmp_path, monkeypatch):
