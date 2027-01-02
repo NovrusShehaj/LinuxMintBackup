@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 from pathlib import Path
 from typing import Any
@@ -395,6 +396,9 @@ def run_backup(
         if request.destination_type in {"internal", "external"}:
             parent_snap = dest.locate(parent.backup_id) if parent else None
             if use_rsync:
+                # Without read permission, rsync would only store another copy of the last
+                # version in each backup. keep_previous makes a hardlink to it instead.
+                no_access = [e.path for e in diff.unreadable if not os.path.isdir(e.path)]
                 try:
                     sync_sources(
                         sources,
@@ -402,7 +406,7 @@ def run_backup(
                         excludes_for_rsync(excludes),
                         parent_snapshot=parent_snap,
                         dry_run=False,
-                        excluded=excluded,
+                        excluded=[*excluded, *no_access],
                     )
                     store_new_permissions(diff.touched, staging.path)
                     missed = find_missed(items, staging.path)

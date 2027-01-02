@@ -16,7 +16,7 @@ from pathlib import Path
 from operatingsystembackup.copy_backend import copy_tree
 from operatingsystembackup.destinations.zip_home import read_zip_folders, validate_arcname
 from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError, OSBackupError
-from operatingsystembackup.fsutil import short_list
+from operatingsystembackup.fsutil import allow_reading_all, short_list
 from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
 from operatingsystembackup.models import FileRecord, FolderRecord, Manifest
 from operatingsystembackup.sources import is_relative_to
@@ -362,6 +362,8 @@ def restore(
         if snapshot is None:
             raise IncompatibleManifestError(f"snapshot directory for {backup_id} is missing")
         log.info("OperatingSystemBackup: restoring local snapshot %s -> %s", snapshot, target)
+        if not dry_run:
+            allow_reading_all(snapshot)  # older versions could store files without read permission
         missing = _find_missing(destination, manifest, snapshot)
         try:
             copy_tree(snapshot, target, dry_run=dry_run)

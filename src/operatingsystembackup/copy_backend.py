@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 
 from operatingsystembackup.errors import OSBackupError
-from operatingsystembackup.fsutil import short_list
+from operatingsystembackup.fsutil import allow_reading, short_list
 from operatingsystembackup.models import (
     DiffResult,
     FileRecord,
@@ -41,6 +41,7 @@ def copy_one(src: Path, dest: Path) -> None:
         dest.symlink_to(os.readlink(src))
         return
     shutil.copy2(src, dest, follow_symlinks=False)
+    allow_reading(dest)
 
 
 def _store(item: InventoryItem, dest: Path, missed: MissedFiles) -> None:
@@ -62,6 +63,7 @@ def hardlink_or_copy(src: Path, dest: Path) -> None:
             shutil.rmtree(dest)
         else:
             dest.unlink()
+    allow_reading(src)  # older versions could store it without read permission
     try:
         os.link(src, dest)
         return
@@ -128,6 +130,16 @@ def materialize(
     return missed
 
 
+def _open_folder(folder: Path, opened: dict[Path, os.stat_result]) -> None:
+    """Make sure that it is possible to add a file to ``folder``, and remember its details."""
+    while not folder.exists():
+        folder = folder.parent
+    if folder.is_dir() and folder not in opened:
+        found = opened[folder] = folder.stat()
+        if not os.access(folder, os.W_OK | os.X_OK):
+            folder.chmod(stat.S_IMODE(found.st_mode) | 0o700)
+
+
 def keep_previous(
     records: list[FileRecord], dest_root: Path, parent_root: Path
 ) -> list[FileRecord]:
@@ -136,15 +148,22 @@ def keep_previous(
     Return the files for which this was not possible.
     """
     missing: list[FileRecord] = []
+    opened: dict[Path, os.stat_result] = {}
     for record in records:
         parent_file = parent_root / record.path
         target = dest_root / record.path
+        folders = target.parents[: len(target.parts) - len(dest_root.parts) - 1]
         try:
+            if any(folder.is_symlink() for folder in folders):
+                missing.append(record)  # a link to another place has replaced its folder
+                continue
             if target.is_dir() and not target.is_symlink():
                 missing.append(record)  # a folder has replaced the file
-            elif os.path.lexists(target):
                 continue
-            elif stat.S_ISLNK(record.mode) and parent_file.is_symlink():
+            if os.path.lexists(target):
+                continue
+            _open_folder(target.parent, opened)
+            if stat.S_ISLNK(record.mode) and parent_file.is_symlink():
                 copy_one(parent_file, target)
             elif snapshot_has(record, parent_file) or (
                 record.sha256 and hash_file(parent_file) == record.sha256
@@ -155,6 +174,10 @@ def keep_previous(
         except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
             log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
             missing.append(record)
+    for folder, found in opened.items():
+        with contextlib.suppress(OSError):
+            os.utime(folder, ns=(found.st_atime_ns, found.st_mtime_ns))
+            folder.chmod(stat.S_IMODE(found.st_mode))
     return missing
 
 
