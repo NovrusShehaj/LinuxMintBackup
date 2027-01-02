@@ -18,7 +18,7 @@ from operatingsystembackup.errors import (
     InsufficientSpaceError,
     OSBackupError,
 )
-from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop
+from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, short_list
 from operatingsystembackup.incremental import (
     apply_retention,
     diff_against_parent,
@@ -92,10 +92,9 @@ def _use_rsync(adapter) -> bool:
     return probe().available
 
 
-def _warn_about_paths(reason: str, paths: list[Path], *, shown: int = 8) -> str:
+def _warn_about_paths(reason: str, paths: list[Path]) -> str:
     """Log one short warning for ``paths``, and return it."""
-    more = f" and {len(paths) - shown} more" if len(paths) > shown else ""
-    warning = f"{reason}: " + ", ".join(str(path) for path in paths[:shown]) + more
+    warning = f"{reason}: {short_list(paths)}"
     log.warning("%s", warning)
     for path in paths:
         log.debug("not in this backup: %s", path)
