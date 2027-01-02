@@ -194,6 +194,121 @@ def test_full_path_is_not_the_end_of_a_path(tmp_path):
     assert [item.abs_path.name for item in items] == ["file"]
 
 
+@pytest.fixture
+def photos(tmp_path, monkeypatch) -> Path:
+    photos = tmp_path / "media" / "disk" / "photos"
+    for name in ("2026/a.jpg", "b.jpg", "media/c.jpg", "my-disk/d.jpg"):
+        (photos / name).parent.mkdir(parents=True, exist_ok=True)
+        (photos / name).write_text(name, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "me"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "me"))
+    return photos
+
+
+def _listed(source: Path, *excludes: str) -> tuple[set[str], bool]:
+    """Return the listed files, and whether the excludes leave out the whole source."""
+    emptied: list[Path] = []
+    items, _skipped = walk_inventory([source], list(excludes), emptied=emptied)
+    assert emptied in ([], [source])
+    return {item.abs_path.relative_to(source).as_posix() for item in items}, bool(emptied)
+
+
+PHOTOS = {"2026/a.jpg", "b.jpg", "media/c.jpg", "my-disk/d.jpg"}
+
+
+@pytest.mark.parametrize(
+    "exclude, expected",
+    [
+        ("media", {"media/c.jpg"}),
+        ("m?dia", {"media/c.jpg"}),
+        ("disk", set()),
+        ("photos", set()),
+        ("*disk*", {"my-disk/d.jpg"}),
+        ("*disk*.jpg", {"my-disk/d.jpg"}),
+        ("*photo*.jpg", set()),
+        ("[!2]*", PHOTOS),
+        ("[!b]*", PHOTOS - {"b.jpg"}),
+    ],
+)
+@pytest.mark.parametrize("folder", ["", "media", "media/disk", "media/disk/photos"])
+def test_name_only_counts_below_the_source(photos, tmp_path, monkeypatch, folder, exclude, expected):
+    """The result also does not depend on the folder in which the program was started."""
+    monkeypatch.chdir(tmp_path / folder)
+    assert _listed(photos, exclude) == (PHOTOS - expected, expected == PHOTOS)
+
+
+def test_relative_path_does_not_exclude_the_source(photos, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert _listed(photos, "media/disk") == (PHOTOS, False)
+    assert _listed(photos, "media/disk/photos") == (PHOTOS, False)
+    assert _listed(photos, "media/disk/photos/2026") == (PHOTOS - {"2026/a.jpg"}, False)
+
+
+@pytest.mark.parametrize("exclude", ["{media}", "{media}/*", "{media}/disk/photos", "*/media/*", "*"])
+def test_source_that_is_covered_is_reported(photos, tmp_path, exclude):
+    exclude = exclude.replace("{media}", str(tmp_path / "media"))
+    assert _listed(photos, exclude) == (set(), True)
+
+
+def test_only_excluded_sources_are_reported(photos, tmp_path):
+    empty = tmp_path / "empty"
+    other = tmp_path / "other"
+    for folder in (empty, other):
+        folder.mkdir()
+    (other / "file").write_text("x", encoding="utf-8")
+    emptied: list[Path] = []
+    excludes = [str(photos.parent), "nothing"]
+    walk_inventory([other, photos, empty], excludes, emptied=emptied)
+    assert emptied == [photos]
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="only a normal user can be locked out"
+)
+def test_unreadable_folder_is_not_reported_as_excluded(tmp_path):
+    source = tmp_path / "data"
+    (source / "locked").mkdir(parents=True)
+    (source / "file.tmp").write_text("x", encoding="utf-8")
+    (source / "locked").chmod(0)
+    try:
+        assert _listed(source, "*.tmp") == (set(), False)
+    finally:
+        (source / "locked").chmod(0o755)
+    assert _listed(source, "*.tmp") == (set(), True)
+
+
+def test_warning_if_a_whole_source_is_left_out(backup):
+    """Without the warning, the backup looks fine, but all files are deleted in it."""
+    assert not [text for text in backup.run("Downloads", "me").warnings if "exclude" in text]
+    result = backup.run("~")
+    (warning,) = [text for text in result.warnings if "exclude" in text]
+    assert "all files of 1 source(s) are left out" in warning
+    assert str(backup.home) in warning
+    assert result.counts["deleted"] == len(FILES) - 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")
+def test_link_to_another_place(photos, tmp_path):
+    """The names in the path of a target only count if they are not a part of the source path.
+
+    The file behind a link is stored in ZIP backups, so an excluded folder like
+    ``private`` must still leave the link out.
+    """
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private" / "file").write_text("x", encoding="utf-8")
+    os.symlink(tmp_path / "private" / "file", photos / "outside")
+    os.symlink(photos / "media" / "c.jpg", photos / "inside")
+    os.symlink(photos, photos / "2026" / "self")
+    assert _listed(photos, "media")[0] == {"2026/a.jpg", "b.jpg", "my-disk/d.jpg", "outside"}
+    assert _listed(photos, "private")[0] == PHOTOS | {"inside"}
+    assert _listed(photos, "photos")[0] == PHOTOS | {"inside", "outside"}
+    assert _listed(photos, "?")[0] == PHOTOS | {"inside", "outside"}
+    assert _listed(photos, tmp_path.name)[0] == PHOTOS | {"inside", "outside"}
+    assert _listed(photos, str(tmp_path / "private"))[0] == PHOTOS | {"inside"}
+    # The folder "media" in the source is also excluded with a pattern for the full path.
+    assert _listed(photos, "*/media")[0] == PHOTOS - {"media/c.jpg"} | {"outside"}
+
+
 def test_source_can_be_in_an_excluded_folder(tmp_path):
     """``docs/private`` is not backed up with ``me``, but its folder ``work`` is its own source."""
     home = tmp_path / "me"

@@ -19,17 +19,23 @@ from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.sources import ExcludeRules, walk_inventory
 
 
-def _is_excluded(path: Path, excludes: list[str], dest: Path | None) -> bool:
+def _is_excluded(path: Path, home: Path, excludes: list[str], dest: Path | None) -> bool:
     """The rules for excludes, written in a simple and slow way."""
     resolved = resolve_path(path)
     if dest is not None and is_relative_to(resolved, dest):
         return True
     for raw in filter(None, excludes):
         pattern = str(Path(raw).expanduser()) if raw.startswith("~") else raw
+        inside = path.relative_to(home)
+        if any(fnmatch.fnmatch(name, pattern) for name in inside.parts):
+            return True
+        if "/" not in pattern and "\\" not in pattern:
+            if pattern.startswith("*") and fnmatch.fnmatch(f"/{inside.as_posix()}", pattern):
+                return True
+            continue
         if not any(ch in pattern for ch in "*?[]") and is_relative_to(resolved, Path(pattern)):
             return True
-        names = [str(resolved), path.name, *resolved.parts]
-        if any(fnmatch.fnmatch(name, pattern) for name in names):
+        if fnmatch.fnmatch(str(resolved), pattern):
             return True
         if fnmatch.fnmatch(resolved.as_posix(), pattern.replace("\\", "/")):
             return True
@@ -87,6 +93,11 @@ EXCLUDES = [
     ["~/docs/inner/"],
     ["~"],
     ["*"],
+    ["home"],
+    ["*hom*"],
+    ["*hom*.txt"],
+    ["*o*.t?t"],
+    ["[!a]*"],
     ["{home}/project"],
     ["{home}/project/"],
     ["{home}/proj"],
@@ -106,14 +117,16 @@ def test_excludes_have_not_changed(home, excludes, dest):
     def listed(path: Path) -> bool:
         # A folder that is excluded is not entered.
         below_home = [path, *path.relative_to(home).parents]
-        return not any(_is_excluded(home / part, excludes, target) for part in below_home[:-1])
+        return not any(_is_excluded(home / part, home, excludes, target) for part in below_home[:-1])
 
     expected = {path for path in home.rglob("*") if path.is_file() and listed(path)}
     assert {item.abs_path for item in items} == {resolve_path(path) for path in expected}
     rules = ExcludeRules(excludes, dest=target)
     for path in home.rglob("*"):
+        if path.parent != home and not listed(path.parent):
+            continue  # files in an excluded folder are not checked
         place = path.relative_to(home.parent).parts
-        assert rules.match(path, place) == _is_excluded(path, excludes, target), path
+        assert rules.match(path, place) == _is_excluded(path, home, excludes, target), path
 
 
 @pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")

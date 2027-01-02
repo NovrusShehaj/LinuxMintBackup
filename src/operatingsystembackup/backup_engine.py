@@ -177,6 +177,7 @@ def run_backup(
     unreadable: list[UnreadablePath] = []
     folders: list[FolderRecord] = []
     excluded: list[Path] = []
+    emptied: list[Path] = []
     mounted: list[Path] | None = [] if use_rsync and probe().one_file_system else None
     items, walk_skipped = walk_inventory(
         sources,
@@ -186,8 +187,17 @@ def run_backup(
         mounted=mounted,
         folders=folders,
         excluded=excluded if use_rsync else None,
+        emptied=emptied,
     )
     file_warnings: list[str] = []
+    if emptied:
+        file_warnings.append(
+            _warn_about_paths(
+                f"all files of {len(emptied)} source(s) are left out because of an exclude. "
+                "Please check the excludes",
+                emptied,
+            )
+        )
     if mounted:
         own_sources = {resolve_path(source) for source in sources}
         mounted = [folder for folder in mounted if resolve_path(folder) not in own_sources]
