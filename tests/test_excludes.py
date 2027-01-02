@@ -16,7 +16,7 @@ from operatingsystembackup.destinations.local import LocalDriveDestination
 from operatingsystembackup.destinations.zip_home import ZipHomeDestination
 from operatingsystembackup.errors import OSBackupError
 from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
-from operatingsystembackup.models import BackupRequest
+from operatingsystembackup.models import BackupRequest, MissedFiles
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
 from operatingsystembackup.rsync_backend import RsyncCapabilities, probe, sync_sources
@@ -161,12 +161,17 @@ def test_name_that_is_a_command_for_rsync(backup, name):
     assert backup.left_out("Downloads", name) == {"Downloads/big", name, f"inner/{name}/file"}
 
 
+def _find_missed_of_an_older_version(items, snapshot: Path) -> MissedFiles:
+    return MissedFiles(gone=[item for item in items if not (snapshot / item.relpath).exists()])
+
+
 def test_file_that_was_missing_is_added_to_the_next_backup(rsync, monkeypatch):
     """Earlier versions left out ``Downloads`` in the source for this exclude."""
     with monkeypatch.context() as patch:
         patch.setattr(backup_engine, "excludes_for_rsync", list)
+        patch.setattr(backup_engine, "find_missed", _find_missed_of_an_older_version)
         first = rsync.run("/Downloads")
-    assert not (first.destination / "home" / "Downloads").exists()
+    assert not (first.destination / "home" / "Downloads" / "big").exists()
     second = rsync.run("/Downloads")
     assert second.kind == "incremental"
     assert second.counts["added"] == 1

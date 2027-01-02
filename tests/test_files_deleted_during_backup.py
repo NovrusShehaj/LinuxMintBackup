@@ -19,7 +19,7 @@ from operatingsystembackup.incremental import (
     load_parent_chain,
     reconstruct_inventory,
 )
-from operatingsystembackup.models import BackupRequest, FileRecord
+from operatingsystembackup.models import BackupRequest, FileRecord, MissedFiles
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
 from operatingsystembackup.rsync_backend import find_missed, probe
@@ -233,15 +233,15 @@ def test_file_that_becomes_a_folder_before_the_comparison_is_deleted(source):
     assert diff.unreadable == diff.kept == []
 
 
-def test_file_that_comes_back_after_rsync_is_not_listed(source, tmp_path):
+def test_file_that_comes_back_after_rsync_is_stored(source, tmp_path):
     items, _skipped = walk_inventory([source], [])
     snapshot = tmp_path / "snapshot"
     (snapshot / "extra" / "data").mkdir(parents=True)
     (snapshot / "extra" / "data" / "keep.txt").write_text("keep", encoding="utf-8")
     missed = find_missed(items, snapshot)
-    # It is not deleted either, so the backup keeps the last version if there is one.
-    assert [item.relpath for item in missed.unreadable] == ["extra/data/temp.txt"]
-    assert missed.gone == []
+    assert missed == MissedFiles()
+    stored = snapshot / "extra" / "data" / "temp.txt"
+    assert stored.read_bytes() == (source / "temp.txt").read_bytes()
 
 
 def test_lost_source_does_not_look_like_deleted_files(backups, source, tmp_path):

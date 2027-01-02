@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from operatingsystembackup import __app_name__
@@ -13,6 +13,7 @@ from operatingsystembackup.copy_backend import keep_previous, materialize as cop
 from operatingsystembackup.destinations import get_destination
 from operatingsystembackup.destinations.zip_home import pack_zip, split_packable, write_manifest_sidecar
 from operatingsystembackup.detect import detect
+from operatingsystembackup.drive_names import find_clashes
 from operatingsystembackup.errors import (
     ArchiveError,
     IncompatibleManifestError,
@@ -263,6 +264,22 @@ def run_backup(
         parent_index = {}
         force_full = True
 
+    if is_drive:
+        clashes = find_clashes(items, folders, dest.root, known=parent_index)
+        if clashes:
+            left_out = {item.relpath for item in clashes}
+            items = [item for item in items if item.relpath not in left_out]
+            excluded.extend(item.abs_path for item in clashes)
+            walk_skipped += len(clashes)
+            file_warnings.append(
+                _warn_about_paths(
+                    f"left out {len(clashes)} file(s), because this drive already has another "
+                    'file with the same name. For example, "Name" and "name" can be the same. '
+                    "Please rename one of them",
+                    [item.abs_path for item in clashes],
+                )
+            )
+
     kind = "full" if parent is None else "incremental"
     checksum_always = request.checksum_always or (cfg.get("incremental") or {}).get("checksum") == "always"
     diff = diff_against_parent(
@@ -376,6 +393,20 @@ def run_backup(
             package_warnings=list(packages.warnings),
         )
 
+    def warn_about_unstorable(files: list[InventoryItem], refused_folders: list[str]) -> None:
+        # Only name a folder if none of its files is in the list.
+        named = {str(folder) for item in files for folder in PurePosixPath(item.relpath).parents}
+        paths = [str(item.abs_path) for item in files]
+        paths += [folder for folder in refused_folders if folder not in named]
+        if paths:
+            file_warnings.append(
+                _warn_about_paths(
+                    f"this drive cannot store {len(paths)} file(s) or folder(s) because of their "
+                    "name, size or type, so this backup does not have their current version",
+                    paths,
+                )
+            )
+
     def leave_out(missed: MissedFiles) -> None:
         """Correct the manifest before it is written, so that it only lists stored files."""
         require_same_devices(devices)
@@ -442,8 +473,9 @@ def run_backup(
                     leave_out_kept(diff, missing)
                     manifest.files = records_for_manifest(diff, kind=kind)
                     manifest.counts = diff.counts
-            if not use_rsync:
-                store_folders(folders, staging.path)
+            if use_rsync:  # it only skips folders with a name that the drive does not allow
+                folders = [f for f in folders if not os.path.lexists(staging.path / f.path)]
+            warn_about_unstorable(missed.unstorable, store_folders(folders, staging.path))
             write_metadata(staging.path, packages)
             manifest.state = "complete"
             manifest.directory = str(staging.final_path or staging.path)

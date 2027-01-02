@@ -253,7 +253,7 @@ def leave_out_missed(
     diff: DiffResult, missed: MissedFiles, parent_index: dict[str, FileRecord]
 ) -> None:
     """Correct ``diff`` for files that could not be stored after the comparison."""
-    paths = {item.relpath for item in [*missed.gone, *missed.unreadable]}
+    paths = {item.relpath for item in [*missed.gone, *missed.unreadable, *missed.unstorable]}
     for items in (diff.added, diff.changed, diff.unchanged, diff.touched):
         items[:] = [item for item in items if item.relpath not in paths]
     for item in missed.gone:
@@ -262,9 +262,10 @@ def leave_out_missed(
     diff.deleted.sort(key=lambda record: record.path)
     for item in missed.unreadable:
         diff.unreadable.append(UnreadablePath(item.abs_path, item.relpath))
+    for item in [*missed.unreadable, *missed.unstorable]:
+        diff.skipped += 1
         if item.relpath in parent_index:
             diff.kept.append(parent_index[item.relpath])
-    diff.skipped += len(missed.unreadable)
 
 
 def leave_out_kept(diff: DiffResult, missing: list[FileRecord]) -> None:

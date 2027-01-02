@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from operatingsystembackup import backup_engine, sources
+from operatingsystembackup import backup_engine, copy_backend, sources
 from operatingsystembackup.destinations import zip_home
 from operatingsystembackup.destinations.cloud import CloudDestination, MemoryCloudProvider
 from operatingsystembackup.destinations.local import LocalDriveDestination
 from operatingsystembackup.destinations.zip_home import ZipHomeDestination, validate_arcname
 from operatingsystembackup.errors import ArchiveError
 from operatingsystembackup.manifest import SCHEMA_VERSION
-from operatingsystembackup.models import BackupRequest, Manifest
+from operatingsystembackup.models import BackupRequest, Manifest, MissedFiles
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import extract_zip, restore, safe_extract_path
 from operatingsystembackup.rsync_backend import probe
@@ -54,6 +54,15 @@ def _act_like_an_older_version(monkeypatch) -> None:
         return path.replace("\\", "/") if path.startswith("extra/") else path
 
     monkeypatch.setattr(zip_home, "validate_arcname", old_arcname)
+    # Older versions stopped at a file that they could not store, or left it out of the list.
+    monkeypatch.setattr(copy_backend, "_is_drive_problem", lambda error, root: True)
+    monkeypatch.setattr(
+        backup_engine,
+        "find_missed",
+        lambda items, snapshot: MissedFiles(
+            gone=[item for item in items if not (snapshot / item.relpath).is_file()]
+        ),
+    )
     monkeypatch.setattr(sources, "archive_relpath", lambda *a, **k: in_list(relpath(*a, **k)))
     monkeypatch.setattr(
         sources, "_location_of", lambda *a: lambda name: in_list(location(*a)(name))
