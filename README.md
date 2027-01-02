@@ -96,7 +96,7 @@ If stdin is a TTY and no local destination is configured, `osbackup backup` swit
 | `--dry-run` | Report planned id, parent, and added/changed/deleted counts; **does not write**. The rsync argv is logged when rsync would be used; it is not executed |
 | `--config PATH` | Config override |
 | `--source PATH` | Repeatable source override (replaces adapter/config sources) |
-| `--exclude PATH` | Repeatable extra exclude |
+| `--exclude PATH` | Repeatable extra exclude: a folder or file (`'~/Downloads'`), or a pattern for names or full paths (`'*.tmp'`, `'~$*'`). Please use single quotes, so that the shell does not change it |
 | `--yes` | Skip confirmation |
 | `--verbose` / `--quiet` | Logging |
 | `--strict-sources` | Fail if any requested source is missing |
