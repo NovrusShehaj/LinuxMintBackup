@@ -8,6 +8,8 @@ import shutil
 import stat
 from pathlib import Path
 
+from operatingsystembackup.errors import OSBackupError
+from operatingsystembackup.fsutil import short_list
 from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem
 from operatingsystembackup.sources import hash_file
 
@@ -127,7 +129,20 @@ def keep_previous(
     return missing
 
 
+def _is_special(path: str) -> bool:
+    try:
+        kind = stat.S_IFMT(os.lstat(path).st_mode)
+    except OSError:
+        return False
+    return kind not in {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}
+
+
 def copy_tree(src: Path, dest: Path, *, dry_run: bool = False) -> None:
+    """Copy a snapshot to ``dest``.
+
+    Sockets, named pipes and devices have no content, so they are skipped with a
+    warning. Raise ``OSBackupError`` after the copy if anything else is missing.
+    """
     if dry_run:
         log.info("would copy %s -> %s", src, dest)
         return
@@ -135,6 +150,35 @@ def copy_tree(src: Path, dest: Path, *, dry_run: bool = False) -> None:
     # Path.is_dir() follows symlinks, so a `latest` snapshot link copies as a tree
     # instead of restoring a single symlink named "latest".
     if src.is_dir():
-        shutil.copytree(src, dest, dirs_exist_ok=True, symlinks=True, ignore_dangling_symlinks=True)
+        special: list[str] = []
+
+        def skip_special(folder: str, names: list[str]) -> set[str]:
+            found = {name for name in names if _is_special(os.path.join(folder, name))}
+            special.extend(os.path.join(folder, name) for name in sorted(found))
+            return found
+
+        failed: list[str] = []
+        try:
+            shutil.copytree(
+                src,
+                dest,
+                dirs_exist_ok=True,
+                symlinks=True,
+                ignore=skip_special,
+                ignore_dangling_symlinks=True,
+            )
+        except shutil.Error as exc:
+            failed = [str(reason) for _source, _target, reason in exc.args[0]]
+        if special:
+            log.warning(
+                "skipped %s socket(s) or other special file(s) that cannot be restored: %s",
+                len(special),
+                short_list(special),
+            )
+        if failed:
+            raise OSBackupError(
+                f"the restore is not complete. {len(failed)} file(s) or folder(s) could not "
+                f"be copied, and everything else was restored to {dest}: {short_list(failed)}"
+            )
         return
     copy_one(src, dest / src.name)
