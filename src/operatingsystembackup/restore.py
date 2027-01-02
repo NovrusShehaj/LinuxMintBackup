@@ -63,6 +63,9 @@ def _remove_empty_folder(path: Path, name: str) -> None:
             f"cannot restore {name!r}: the folder {path} contains other files. "
             "Please restore to an empty folder"
         )
+    for folder, _folders, _files in os.walk(path):
+        with contextlib.suppress(PermissionError):  # it belongs to another user
+            os.chmod(folder, 0o700)  # it may be read-only
     for folder, _folders, _files in os.walk(path, topdown=False):
         os.rmdir(folder)
 

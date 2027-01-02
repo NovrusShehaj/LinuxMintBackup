@@ -176,6 +176,19 @@ def test_folder_that_was_a_file_in_between(backups):
 
 
 @posix_only
+def test_read_only_empty_folder_is_replaced_by_a_file(zips):
+    zips.add("name/inner", 0o555, file=False)
+    (zips.source / "name").chmod(0o555)
+    first = zips.run()
+    (zips.source / "name").chmod(0o755)
+    shutil.rmtree(zips.source / "name")
+    (zips.source / "name").write_text("file", encoding="utf-8")
+    second = zips.run()
+    zips.restore(first)
+    assert (zips.restore(second) / "name").read_text(encoding="utf-8") == "file"
+
+
+@posix_only
 def test_folder_of_another_user_is_used_as_it_is(zips, monkeypatch):
     zips.add("folder")
     result = zips.run()
