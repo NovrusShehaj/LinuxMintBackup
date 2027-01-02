@@ -111,6 +111,14 @@ class UnreadablePath:
 
 
 @dataclass
+class MissedFiles:
+    """Files that were there for the comparison, but could not be stored later."""
+
+    gone: list[InventoryItem] = field(default_factory=list)
+    unreadable: list[InventoryItem] = field(default_factory=list)
+
+
+@dataclass
 class FileRecord:
     path: str
     size: int

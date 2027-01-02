@@ -10,8 +10,8 @@ from pathlib import Path
 
 from operatingsystembackup.errors import OSBackupError
 from operatingsystembackup.fsutil import short_list
-from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem
-from operatingsystembackup.sources import hash_file
+from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem, MissedFiles
+from operatingsystembackup.sources import hash_file, note_missed
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -34,6 +34,18 @@ def copy_one(src: Path, dest: Path) -> None:
         dest.symlink_to(os.readlink(src))
         return
     shutil.copy2(src, dest, follow_symlinks=False)
+
+
+def _store(item: InventoryItem, dest: Path, missed: MissedFiles) -> None:
+    """Copy ``item`` to ``dest``, or add it to ``missed`` if it is gone or unreadable."""
+    try:
+        copy_one(item.abs_path, dest)
+    except OSError:
+        if not note_missed(item, missed):
+            # The file is there, so this raises again if the destination has a problem.
+            copy_one(item.abs_path, dest)
+        elif os.path.lexists(dest):
+            dest.unlink()
 
 
 def hardlink_or_copy(src: Path, dest: Path) -> None:
@@ -75,57 +87,61 @@ def materialize(
     parent_root: Path | None = None,
     kind: str = "full",
     dry_run: bool = False,
-) -> None:
-    """Build a complete snapshot tree at dest_root.
+) -> MissedFiles:
+    """Build a complete snapshot tree at dest_root, and return what is missing in it.
 
     Full copies every source file. Incremental copies added/changed files and
     hardlinks unchanged files from parent_root when possible. Symlinks are always
     created again, because macOS would hardlink the target instead of the link.
     """
+    missed = MissedFiles()
     if dry_run:
         log.info("copy backend dry-run: %s files", len(items))
-        return
+        return missed
     dest_root.mkdir(parents=True, exist_ok=True)
     if kind == "full" or diff is None or parent_root is None:
         for item in items:
-            copy_one(item.abs_path, dest_root / item.relpath)
-        return
+            _store(item, dest_root / item.relpath, missed)
+        return missed
     for item in [*diff.added, *diff.changed]:
-        copy_one(item.abs_path, dest_root / item.relpath)
+        _store(item, dest_root / item.relpath, missed)
     for item in diff.unchanged:
         parent_file = parent_root / item.relpath
         target = dest_root / item.relpath
         if not item.is_symlink and _snapshot_has(item, parent_file):
             hardlink_or_copy(parent_file, target)
         else:
-            copy_one(item.abs_path, target)
+            _store(item, target, missed)
+    return missed
 
 
 def keep_previous(
     records: list[FileRecord], dest_root: Path, parent_root: Path
-) -> list[Path]:
+) -> list[FileRecord]:
     """Carry over the last readable version of files that cannot be read now.
 
     Return the files for which this was not possible.
     """
-    missing: list[Path] = []
+    missing: list[FileRecord] = []
     for record in records:
         parent_file = parent_root / record.path
         target = dest_root / record.path
         try:
-            if os.path.lexists(target):
+            if target.is_dir() and not target.is_symlink():
+                missing.append(record)  # a folder has replaced the file
+            elif os.path.lexists(target):
                 continue
-            if stat.S_ISLNK(record.mode) and parent_file.is_symlink():
+            elif stat.S_ISLNK(record.mode) and parent_file.is_symlink():
                 copy_one(parent_file, target)
             elif _snapshot_has(record, parent_file) or (
                 record.sha256 and hash_file(parent_file) == record.sha256
             ):
                 hardlink_or_copy(parent_file, target)
             else:
-                missing.append(target)
+                missing.append(record)
         except (PermissionError, FileNotFoundError, NotADirectoryError, FileExistsError):
             log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
-            missing.append(target)
+            missing.append(record)
     return missing
 
 

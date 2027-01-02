@@ -16,9 +16,10 @@ from operatingsystembackup.models import (
     InventoryItem,
     Manifest,
     ManifestSummary,
+    MissedFiles,
     UnreadablePath,
 )
-from operatingsystembackup.sources import hash_file
+from operatingsystembackup.sources import hash_file, means_gone
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -164,10 +165,9 @@ def diff_against_parent(
 
         try:
             item.sha256 = _content_hash(item)
-        except FileNotFoundError:
-            continue  # deleted after the inventory was made
-        except OSError:
-            unreadable.append(UnreadablePath(item.abs_path, item.relpath))
+        except OSError as exc:
+            if not means_gone(exc):
+                unreadable.append(UnreadablePath(item.abs_path, item.relpath))
             continue
 
         found.add(item.relpath)
@@ -192,16 +192,7 @@ def diff_against_parent(
         if unreadable_paths and _is_unreadable(path, unreadable_paths):
             kept.append(record)
             continue
-        deleted.append(
-            FileRecord(
-                path=record.path,
-                size=record.size,
-                mtime_ns=record.mtime_ns,
-                mode=record.mode,
-                sha256=record.sha256,
-                status="deleted",
-            )
-        )
+        deleted.append(_deleted_record(record))
     deleted.sort(key=lambda rec: rec.path)
     return DiffResult(
         added=added,
@@ -211,6 +202,43 @@ def diff_against_parent(
         kept=kept,
         unreadable=unreadable,
     )
+
+
+def _deleted_record(record: FileRecord) -> FileRecord:
+    return FileRecord(
+        path=record.path,
+        size=record.size,
+        mtime_ns=record.mtime_ns,
+        mode=record.mode,
+        sha256=record.sha256,
+        status="deleted",
+    )
+
+
+def leave_out_missed(
+    diff: DiffResult, missed: MissedFiles, parent_index: dict[str, FileRecord]
+) -> None:
+    """Correct ``diff`` for files that could not be stored after the comparison."""
+    paths = {item.relpath for item in [*missed.gone, *missed.unreadable]}
+    for items in (diff.added, diff.changed, diff.unchanged):
+        items[:] = [item for item in items if item.relpath not in paths]
+    for item in missed.gone:
+        if item.relpath in parent_index:
+            diff.deleted.append(_deleted_record(parent_index[item.relpath]))
+    diff.deleted.sort(key=lambda record: record.path)
+    for item in missed.unreadable:
+        diff.unreadable.append(UnreadablePath(item.abs_path, item.relpath))
+        if item.relpath in parent_index:
+            diff.kept.append(parent_index[item.relpath])
+    diff.skipped += len(missed.unreadable)
+
+
+def leave_out_kept(diff: DiffResult, missing: list[FileRecord]) -> None:
+    """Correct ``diff`` for unreadable files whose last version is not available."""
+    paths = {record.path for record in missing}
+    diff.kept[:] = [record for record in diff.kept if record.path not in paths]
+    diff.deleted.extend(_deleted_record(record) for record in missing)
+    diff.deleted.sort(key=lambda record: record.path)
 
 
 def records_for_manifest(diff: DiffResult, *, kind: str) -> list[FileRecord]:
