@@ -124,9 +124,18 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Files that are deleted while a backup is running are left out of it. If a whole source is moved or disconnected, for example an external drive, the backup stops with an error and is not saved, because all files would look deleted otherwise.
 - rsync stays on the file system of each source. A folder inside a source where another drive or a network share is mounted is skipped with a warning. To back it up, add it as its own source next to the others. To hide the warning, exclude the folder. ZIP, cloud and copy backups include mounted folders.
 - Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted, and only listed if their permissions or date changed. Full backups list every file (via `files.jsonl`).
-- Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed.
+- Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed. An old drive backup is renamed to `.deleting-*` first, so it is not in the history anymore while it is deleted. If the deletion is interrupted or fails, the next backup tries again.
 
 Interrupted runs can leave `partial-*` directories or `*.zip.partial` files. The next run will not use a partial as a parent, and an existing complete backup remains available. For ZIP backups, a leftover sidecar without a readable published archive is ignored. If interruption occurs after a ZIP is published but before its sidecars are written, the valid embedded manifest still makes the archive discoverable. If a needed parent ZIP is missing or invalid, or its file list does not match its manifest counts, the next run falls back to a full backup. This metadata recovery is not an exhaustive content-integrity check of every archived file.
+
+Older versions could delete an old drive backup only in part, for example if it had read-only folders. Restoring such a backup restores everything that is left, and then fails with the names of the missing files. If a folder in `osbackup/` has no `manifest.json` anymore, the program shows a warning and does not delete it. If you do not need it, please delete it like this:
+
+```bash
+find FOLDER -type d -exec chmod u+rwx {} +
+rm -rf FOLDER
+```
+
+Please do not use `chmod -R` there, because newer backups can share the same files.
 
 ## Configuration
 

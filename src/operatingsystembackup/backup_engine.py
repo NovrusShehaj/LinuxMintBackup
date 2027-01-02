@@ -463,13 +463,19 @@ def run_backup(
             max_days=inc.get("retention_max_days"),
             now=moment,
         )
-        for chain in doomed:
-            for summary in chain:
-                if summary.backup_id == backup_id:
-                    continue
-                dest.delete_backup(summary.backup_id)
     except (OSError, ArchiveError, OSBackupError) as exc:
         log.warning("retention skipped: %s", exc)
+        doomed = []
+    for chain in doomed:
+        # The newest comes first. If this stops, no backup is left without its parent.
+        for summary in sorted(chain, key=lambda summary: summary.timestamp, reverse=True):
+            if summary.backup_id == backup_id:
+                continue
+            try:
+                dest.delete_backup(summary.backup_id)
+            except (OSError, ArchiveError, OSBackupError) as exc:
+                log.warning("could not delete the old backup %s: %s", summary.backup_id, exc)
+                break
 
     return BackupResult(
         backup_id=backup_id,
