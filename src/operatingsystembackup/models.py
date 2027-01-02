@@ -87,6 +87,8 @@ class InventoryItem:
     is_symlink: bool = False
     sha256: str | None = None
     status: FileStatus | None = None
+    # The file behind a symlink, if the backup stores its content instead of the link.
+    target: str | None = None
 
     @property
     def is_special(self) -> bool:
@@ -116,6 +118,7 @@ class FileRecord:
     mode: int
     sha256: str | None = None
     status: FileStatus | None = None
+    target: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -127,6 +130,8 @@ class FileRecord:
         }
         if self.sha256 is not None:
             data["sha256"] = self.sha256
+        if self.target is not None:
+            data["target"] = self.target
         return data
 
     @classmethod
@@ -138,6 +143,7 @@ class FileRecord:
             mode=int(data.get("mode", 0)),
             sha256=data.get("sha256"),
             status=data.get("status"),
+            target=data.get("target"),
         )
 
 

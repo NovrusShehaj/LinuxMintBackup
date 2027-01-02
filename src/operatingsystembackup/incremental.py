@@ -114,12 +114,9 @@ def parent_file_index(parent: ManifestSummary | None, opener) -> dict[str, FileR
     return reconstruct_inventory(chain)
 
 
-def _content_hash(item: InventoryItem, *, follow_links: bool) -> str | None:
+def _content_hash(item: InventoryItem) -> str | None:
     """Hash the content of ``item``. Raise ``OSError`` if it cannot be read."""
-    if item.is_symlink:
-        if follow_links:
-            with item.abs_path.open("rb"):
-                pass
+    if item.is_symlink and item.target is None:
         return None
     if item.is_special:
         return None
@@ -137,14 +134,12 @@ def diff_against_parent(
     *,
     checksum_always: bool = False,
     unreadable: list[UnreadablePath] | None = None,
-    follow_links: bool = False,
 ) -> DiffResult:
     """Compare the current files with the parent backup.
 
     Files that cannot be read are not added or changed, and they are not deleted
     either: ``kept`` lists the records of their last readable version.
-    ``unreadable`` holds what the inventory could not read. Use ``follow_links``
-    if the destination stores the content of a symlink's target.
+    ``unreadable`` holds what the inventory could not read.
     """
     unreadable = list(unreadable or [])
     found: set[str] = set()
@@ -158,6 +153,7 @@ def diff_against_parent(
             item.size == previous.size
             and item.mtime_ns == previous.mtime_ns
             and item.mode == previous.mode
+            and item.target == previous.target
         )
         if meta_same and not checksum_always:
             item.status = "unchanged"
@@ -167,7 +163,7 @@ def diff_against_parent(
             continue
 
         try:
-            item.sha256 = _content_hash(item, follow_links=follow_links)
+            item.sha256 = _content_hash(item)
         except FileNotFoundError:
             continue  # deleted after the inventory was made
         except OSError:
@@ -239,6 +235,7 @@ def _item_record(item: InventoryItem, status: str) -> FileRecord:
         mode=item.mode,
         sha256=item.sha256,
         status=status,  # type: ignore[arg-type]
+        target=item.target,
     )
 
 

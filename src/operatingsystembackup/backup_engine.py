@@ -223,7 +223,6 @@ def run_backup(
         parent_index,
         checksum_always=checksum_always,
         unreadable=unreadable,
-        follow_links=not is_drive,
     )
     items = [*diff.added, *diff.changed, *diff.unchanged]
     diff.skipped = walk_skipped + len(diff.unreadable) - len(unreadable)
