@@ -243,6 +243,8 @@ class DiffResult:
     changed: list[InventoryItem]
     deleted: list[FileRecord]
     unchanged: list[InventoryItem]
+    # The unchanged files with other permissions or another date than before.
+    touched: list[InventoryItem] = field(default_factory=list)
     skipped: int = 0
     kept: list[FileRecord] = field(default_factory=list)
     unreadable: list[UnreadablePath] = field(default_factory=list)

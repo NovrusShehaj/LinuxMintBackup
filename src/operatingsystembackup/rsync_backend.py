@@ -141,6 +141,28 @@ def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
     raise OSBackupError(f"rsync exited {result.returncode}: {stderr}")
 
 
+def store_new_permissions(touched: list[InventoryItem], snapshot: Path) -> None:
+    """Store files again if rsync kept their old permissions.
+
+    If only the permissions changed, openrsync makes a hardlink to the last
+    snapshot. Setting them there would also change that older snapshot.
+    """
+    for item in touched:
+        stored = snapshot / item.relpath
+        try:
+            found = stored.lstat()
+        except OSError:
+            continue  # find_missed reports it
+        if (
+            stat.S_ISREG(found.st_mode)
+            and found.st_nlink > 1
+            and stat.S_IMODE(found.st_mode) != stat.S_IMODE(item.mode)
+        ):
+            stored.unlink()
+            cmd = build_command(item.abs_path, stored.parent, [])
+            run_rsync([part for part in cmd if part != "--delete"])
+
+
 def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
     """Return the files that rsync did not store because they changed during the backup."""
     missed = MissedFiles()
