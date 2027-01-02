@@ -42,7 +42,13 @@ from operatingsystembackup.models import (
     UnreadablePath,
 )
 from operatingsystembackup.platforms import get_adapter
-from operatingsystembackup.rsync_backend import build_command, find_missed, probe, sync_sources
+from operatingsystembackup.rsync_backend import (
+    build_command,
+    find_missed,
+    probe,
+    store_new_permissions,
+    sync_sources,
+)
 from operatingsystembackup.sources import (
     discover_sources,
     estimate_bytes,
@@ -360,6 +366,7 @@ def run_backup(
                         parent_snapshot=parent_snap,
                         dry_run=False,
                     )
+                    store_new_permissions(diff.touched, staging.path)
                     missed = find_missed(items, staging.path)
                 except OSBackupError as exc:
                     log.warning("rsync failed (%s); falling back to copy backend", exc)

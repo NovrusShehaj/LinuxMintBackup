@@ -19,7 +19,8 @@ from operatingsystembackup.destinations.zip_home import ZipHomeDestination
 from operatingsystembackup.models import BackupRequest
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore, restored_permissions
-from operatingsystembackup.rsync_backend import probe
+from operatingsystembackup.rsync_backend import probe, store_new_permissions
+from operatingsystembackup.sources import walk_inventory
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows only has a read-only flag")
 STAMP = 1_600_000_000
@@ -96,7 +97,8 @@ def test_permissions_and_dates_are_restored(backups):
 def test_change_of_only_the_details_is_recorded(backups, monkeypatch):
     for name in ("key", "script", "dated", "same"):
         _write(backups.source / name)
-    backups.run()
+    before = _details(backups.source)
+    first = backups.run()
     (backups.source / "key").chmod(0o600)
     (backups.source / "script").chmod(0o755)
     os.utime(backups.source / "dated", (STAMP + 99, STAMP + 99))
@@ -109,6 +111,30 @@ def test_change_of_only_the_details_is_recorded(backups, monkeypatch):
     assert third.counts["unchanged"] == 4
     shutil.rmtree(backups.target)
     assert _details(backups.restore(third)) == _details(backups.source)
+    shutil.rmtree(backups.target)
+    assert _details(backups.restore(first)) == before
+
+
+@posix_only
+def test_hardlink_with_old_permissions_is_replaced(tmp_path):
+    if not probe().available:
+        pytest.skip("rsync is not available")
+    source = tmp_path / "data"
+    source.mkdir()
+    _write(source / "key", 0o600)
+    _write(source / "same", 0o644)
+    items, _skipped = walk_inventory([source], [])
+    older, newer = (tmp_path / name / "extra" / "data" for name in ("older", "newer"))
+    for folder in (older, newer):
+        folder.mkdir(parents=True)
+    # This is what the rsync of macOS does if only the permissions changed.
+    for name in ("key", "same"):
+        _write(older / name, 0o644)
+        os.link(older / name, newer / name)
+    store_new_permissions(items, tmp_path / "newer")
+    assert _details(newer) == _details(source)
+    assert _details(older)["key"][0] == 0o644
+    assert (newer / "same").stat().st_ino == (older / "same").stat().st_ino
 
 
 def test_restoring_twice_replaces_a_read_only_file(zips):
