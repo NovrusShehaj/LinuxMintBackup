@@ -125,6 +125,7 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
     return f"{prefix}/{rel_s}".replace("\\", "/")
 
 
+_SEPARATOR = re.compile(r"[/\\]" if os.name == "nt" else "/")
 # rsync also compares the name of each file with an exclude like this. It reads
 # all other excludes in its own way, for example a full path starts at the source.
 _SAME_FOR_RSYNC = re.compile(r"[^/\\\[\]?!+-][^/\\\[\]?]*")
@@ -165,14 +166,20 @@ class ExcludeRules:
     """The excludes of a backup, prepared once because every file is compared with them.
 
     An exclude is a path, which also excludes everything in it, or a pattern for
-    the full path or for the name of any file or folder in the path.
+    the full path or for the name of any file or folder in the path. An exclude
+    like ``docs/private`` is the end of a path in one of the ``sources``.
     """
 
-    def __init__(self, excludes: list[str], *, dest: Path | None = None) -> None:
+    def __init__(
+        self, excludes: list[str], *, dest: Path | None = None, sources: list[Path] | None = None
+    ) -> None:
+        # The source that is the deepest in the folder tree comes first.
+        self._sources = sorted(sources or [], key=lambda source: -len(source.parts))
         self._paths: set[Path] = set() if dest is None else {resolve_path(dest)}
         self._full: list[re.Pattern[str]] = []
         self._names: list[re.Pattern[str]] = []
         self._rsync: list[re.Pattern[str]] = []
+        self._ends: list[_PathEnd] = []
         for raw in excludes:
             if not raw:
                 continue
@@ -185,6 +192,8 @@ class ExcludeRules:
             self._names.append(_compile(pattern))
             if _SAME_FOR_RSYNC.fullmatch(pattern):
                 self._rsync.append(self._names[-1])
+            if _SEPARATOR.search(pattern) and not Path(pattern).anchor:
+                self._ends.append(_PathEnd(pattern))
             self._full.append(_compile(pattern))
             if "\\" in pattern:
                 self._full.append(_compile(pattern.replace("\\", "/")))
@@ -202,10 +211,34 @@ class ExcludeRules:
         text = os.path.normcase(resolved)
         return any(pattern.match(text) for pattern in self._full)
 
-    def match(self, path: Path) -> bool:
+    def match_end(self, path: Path, place: tuple[str, ...]) -> bool:
+        """Return whether the end of ``place`` is excluded, without a look at its parents.
+
+        ``place`` is where ``path`` is in its source. It starts with the name of
+        the source, and has the names of all folders up to ``path``.
+        """
+        return any(end.match(path, place) for end in self._ends)
+
+    def match(self, path: Path, place: tuple[str, ...] = ()) -> bool:
         """Return whether ``path``, or the file behind it if it is a link, is excluded."""
         resolved = resolve_path(path)
-        return self.match_entry(resolved, path.name) or self.match_folder(resolved)
+        return (
+            self.match_entry(resolved, path.name)
+            or self.match_folder(resolved)
+            or self.match_end(path, place)
+            or (resolved != path and self._match_target(resolved))
+        )
+
+    def _match_target(self, resolved: Path) -> bool:
+        """Return whether the target of a link, or a folder that it is in, ends like an exclude."""
+        for source in self._sources:
+            if resolved.is_relative_to(source):
+                place = (source.name, *resolved.relative_to(source).parts)
+                return any(
+                    self.match_end(source.joinpath(*place[1:end]), place[:end])
+                    for end in range(2, len(place) + 1)
+                )
+        return False
 
     def rsync_excludes(self, name: str) -> bool:
         """Return whether rsync excludes each file and folder with this name by itself."""
@@ -215,6 +248,34 @@ class ExcludeRules:
     def _match_name(self, name: str) -> bool:
         name = os.path.normcase(name)
         return any(pattern.match(name) for pattern in self._names)
+
+
+class _PathEnd:
+    """An exclude like ``docs/private``, ``docs/*.tmp`` or ``build/``.
+
+    The rules are the same as in rsync. A wildcard only matches in one name, but
+    ``**`` matches one or more names. With a separator at the end, only folders
+    are excluded.
+    """
+
+    def __init__(self, pattern: str) -> None:
+        names = _SEPARATOR.split(pattern)
+        self._only_folders = not names[-1]
+        self._names = [None if name == "**" else _compile(name) for name in names if name]
+
+    def match(self, path: Path, place: tuple[str, ...]) -> bool:
+        if not _ends_with([os.path.normcase(name) for name in place], self._names):
+            return False
+        return not self._only_folders or (os.path.isdir(path) and not os.path.islink(path))
+
+
+def _ends_with(place: list[str], names: list[re.Pattern[str] | None]) -> bool:
+    if not names:
+        return True
+    *before, last = names
+    if last is None:
+        return any(_ends_with(place[:end], before) for end in range(len(place)))
+    return bool(place and last.match(place[-1])) and _ends_with(place[:-1], before)
 
 
 def _compile(pattern: str) -> re.Pattern[str]:
@@ -301,7 +362,8 @@ def walk_inventory(
     exclude by itself are added to ``excluded``.
     """
     home = home or Path.home()
-    rules = ExcludeRules(excludes, dest=dest)
+    roots = [resolve_path(source) for source in sources]
+    rules = ExcludeRules(excludes, dest=dest, sources=roots)
     items: list[InventoryItem] = []
     skipped = 0
 
@@ -359,7 +421,8 @@ def walk_inventory(
             resolved = resolve_path(current) if os.name == "nt" else current
             # Only links in such a folder can lead to a place that is not excluded.
             folder_excluded = rules.match_folder(resolved)
-            left_out = {name for name in dirnames if rules.match(current / name)}
+            place = (root.name, *current.relative_to(root).parts)
+            left_out = {name for name in dirnames if rules.match(current / name, (*place, name))}
             for name in left_out:
                 exclude(current / name)
             dirnames[:] = [name for name in dirnames if name not in left_out]
@@ -375,15 +438,19 @@ def walk_inventory(
                 try:
                     found = path.lstat()
                 except OSError as exc:
-                    if rules.match(path):
+                    if rules.match(path, (*place, name)):
                         exclude(path)
                     else:
                         skip(path, root, prefix, exc)
                     continue
                 if stat.S_ISLNK(found.st_mode):
-                    is_excluded = rules.match(path)
+                    is_excluded = rules.match(path, (*place, name))
                 else:
-                    is_excluded = folder_excluded or rules.match_entry(resolved / name, name)
+                    is_excluded = (
+                        folder_excluded
+                        or rules.match_entry(resolved / name, name)
+                        or rules.match_end(path, (*place, name))
+                    )
                 if is_excluded:
                     exclude(path)
                     continue

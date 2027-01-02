@@ -33,6 +33,10 @@ def _is_excluded(path: Path, excludes: list[str], dest: Path | None) -> bool:
             return True
         if fnmatch.fnmatch(resolved.as_posix(), pattern.replace("\\", "/")):
             return True
+        ends = pattern.split("/")
+        if len(ends) > 1 and not Path(pattern).anchor:
+            if all(map(fnmatch.fnmatch, resolved.parts[-len(ends) :], ends)):
+                return True
     return False
 
 
@@ -76,6 +80,8 @@ EXCLUDES = [
     ["caf\u00e9"],
     ["docs"],
     ["docs/*"],
+    ["docs/inner"],
+    ["project/?af*"],
     ["inner"],
     ["~/docs/inner"],
     ["~/docs/inner/"],
@@ -106,7 +112,8 @@ def test_excludes_have_not_changed(home, excludes, dest):
     assert {item.abs_path for item in items} == {resolve_path(path) for path in expected}
     rules = ExcludeRules(excludes, dest=target)
     for path in home.rglob("*"):
-        assert rules.match(path) == _is_excluded(path, excludes, target), path
+        place = path.relative_to(home.parent).parts
+        assert rules.match(path, place) == _is_excluded(path, excludes, target), path
 
 
 @pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")

@@ -102,6 +102,20 @@ def rsync(tmp_path, monkeypatch) -> Backup:
         ("{home}/Downloads", {"Downloads/big"}),
         ("*/docs/*.t?t", {"docs/a.txt", "docs/inner/c.txt"}),
         ("*.tmp", {"docs/b.tmp"}),
+        ("docs/inner", {"docs/inner/c.txt"}),
+        ("docs/inner/", {"docs/inner/c.txt"}),
+        (os.path.join("docs", "inner"), {"docs/inner/c.txt"}),
+        ("inner/", {"docs/inner/c.txt"}),
+        ("docs/*.txt", {"docs/a.txt"}),
+        ("docs/**/*.txt", {"docs/inner/c.txt"}),
+        ("docs/**", {name for name in FILES if name.startswith("docs/")}),
+        ("docs/~$*", {"docs/~$a.docx"}),
+        ("me/Downloads", {"Downloads/big"}),
+        ("me/big", set()),
+        ("ocs/inner", set()),
+        ("Downloads/big", {"Downloads/big"}),
+        ("Downloads/big/", set()),
+        ("~t/", set()),
     ],
 )
 def test_exclude_is_left_out_of_the_backup(backup, exclude, expected):
@@ -130,6 +144,97 @@ def test_link_into_an_excluded_folder_is_left_out(rsync):
     result = rsync.run("~/Downloads")
     assert not os.path.lexists(result.destination / "home" / "docs" / "link")
     assert (result.destination / "home" / "docs" / "a.txt").is_file()
+
+
+def test_end_of_a_path_is_excluded_in_every_folder(backup):
+    for name in ("a/docs/inner/one", "b/c/docs/inner/two", "b/inner/three", "docs-inner/four"):
+        backup.add(name)
+    expected = {"docs/inner/c.txt", "a/docs/inner/one", "b/c/docs/inner/two"}
+    assert backup.left_out("docs/inner") == expected
+
+
+def test_two_stars_match_several_folders(backup):
+    for name in ("a/one/file", "a/one/two/file", "a/one/two/three/file", "a/file", "b/one/file"):
+        backup.add(name)
+    expected = {"a/one/file", "a/one/two/file", "a/one/two/three/file"}
+    assert backup.left_out("a/**/file") == expected
+
+
+def test_full_path_is_not_the_end_of_a_path(tmp_path):
+    (tmp_path / "me" / "docs" / "inner").mkdir(parents=True)
+    (tmp_path / "me" / "docs" / "inner" / "file").write_text("x", encoding="utf-8")
+    items, _skipped = walk_inventory([tmp_path / "me"], ["/docs/inner", "/inner/"])
+    assert [item.abs_path.name for item in items] == ["file"]
+
+
+def test_source_can_be_in_an_excluded_folder(tmp_path):
+    """``docs/private`` is not backed up with ``me``, but its folder ``work`` is its own source."""
+    home = tmp_path / "me"
+    work = home / "docs" / "private" / "work"
+    work.mkdir(parents=True)
+    for folder in (home, work, work.parent):
+        (folder / "file").write_text("x", encoding="utf-8")
+    items, _skipped = walk_inventory([home, work], ["docs/private"], home=home)
+    assert {item.abs_path for item in items} == {home / "file", work / "file"}
+    if os.name != "nt":
+        os.symlink("file", work / "link")
+        items, _skipped = walk_inventory([home, work], ["docs/private"], home=home)
+        assert work / "link" in {item.abs_path for item in items}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")
+def test_links_and_the_end_of_a_path(tmp_path):
+    home = tmp_path / "me"
+    for name in ("docs/private/deep/file", "other/file"):
+        (home / name).parent.mkdir(parents=True)
+        (home / name).write_text("x", encoding="utf-8")
+    os.symlink(home / "docs" / "private" / "deep" / "file", home / "into")
+    os.symlink(home / "other" / "file", home / "docs" / "link")
+    os.symlink("missing", home / "docs" / "broken")
+
+    def links(*excludes: str) -> set[str]:
+        items, _skipped = walk_inventory([home], list(excludes), home=home)
+        return {item.abs_path.name for item in items if item.is_symlink}
+
+    assert links() == {"into", "link", "broken"}
+    assert links("docs/private") == {"link", "broken"}
+    assert links("private/") == {"link", "broken"}
+    assert links("docs/link", "docs/broken") == {"into"}
+    assert links("link/", "broken/", "deep/file/") == {"into", "link", "broken"}
+    assert links("other/file") == {"into", "broken"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")
+def test_link_to_a_folder_is_not_a_folder(rsync):
+    (rsync.home / "other").mkdir()
+    link = rsync.home / "docs" / "link"
+    os.symlink(rsync.home / "other", link)
+    assert os.path.lexists(rsync.run("docs/link/").destination / "home" / "docs" / "link")
+    assert not os.path.lexists(rsync.run("docs/link").destination / "home" / "docs" / "link")
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="only a normal user can be locked out"
+)
+def test_folder_that_cannot_be_searched_does_not_stop_the_backup(tmp_path):
+    home = tmp_path / "me"
+    (home / "locked" / "build").mkdir(parents=True)
+    (home / "locked" / "file").write_text("x", encoding="utf-8")
+    (home / "locked").chmod(0o444)
+    try:
+        items, skipped = walk_inventory([home], ["build/", "locked/file/"], home=home)
+    finally:
+        (home / "locked").chmod(0o755)
+    assert items == []
+    assert skipped > 0
+
+
+def test_relative_destination_is_not_a_pattern(backup, tmp_path, monkeypatch):
+    """Only the destination is left out, and not each folder with the same name."""
+    backup.add("docs/backups/file")
+    monkeypatch.chdir(tmp_path)
+    backup.root = Path("backups")
+    assert backup.left_out() == set()
 
 
 @posix_only
