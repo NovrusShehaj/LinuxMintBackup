@@ -11,7 +11,9 @@ import re
 import stat
 import unicodedata
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
+from typing import Callable
 
 from operatingsystembackup.errors import InaccessibleSourceError
 from operatingsystembackup.fsutil import expand_path, is_relative_to, resolve_path
@@ -136,34 +138,54 @@ def _resolve_folder(path: Path) -> Path:
     return path.parent.resolve(strict=False) / path.name
 
 
-def is_excluded(path: Path, excludes: list[str], *, dest: Path | None = None) -> bool:
-    resolved = resolve_path(path)
-    if dest is not None:
-        dest_r = resolve_path(dest)
-        if resolved == dest_r or is_relative_to(resolved, dest_r):
+class ExcludeRules:
+    """The excludes of a backup, prepared once because every file is compared with them.
+
+    An exclude is a path, which also excludes everything in it, or a pattern for
+    the full path or for the name of any file or folder in the path.
+    """
+
+    def __init__(self, excludes: list[str], *, dest: Path | None = None) -> None:
+        self._paths: set[Path] = set() if dest is None else {resolve_path(dest)}
+        self._full: list[re.Pattern[str]] = []
+        self._names: list[re.Pattern[str]] = []
+        for raw in excludes:
+            if not raw:
+                continue
+            pattern = str(Path(raw).expanduser()) if raw.startswith("~") else raw
+            if not any(ch in pattern for ch in "*?[]"):
+                with suppress(OSError, ValueError):
+                    self._paths.add(resolve_path(pattern))
+            self._names.append(_compile(pattern))
+            self._full.append(_compile(pattern))
+            if "\\" in pattern:
+                self._full.append(_compile(pattern.replace("\\", "/")))
+
+    def match_folder(self, resolved: Path) -> bool:
+        """Return whether everything in the folder ``resolved`` is excluded."""
+        return not self._paths.isdisjoint((resolved, *resolved.parents)) or any(
+            self._match_name(part) for part in resolved.parts
+        )
+
+    def match_entry(self, resolved: Path, name: str) -> bool:
+        """Return whether a file or folder is excluded, without a look at its parents."""
+        if resolved in self._paths or self._match_name(name):
             return True
-    text = str(resolved)
-    posix = resolved.as_posix()
-    for raw in excludes:
-        if not raw:
-            continue
-        pattern = str(Path(raw).expanduser()) if raw.startswith("~") else raw
-        try:
-            exp = resolve_path(pattern) if not any(ch in pattern for ch in "*?[]") else None
-        except (OSError, ValueError):
-            exp = None
-        if exp is not None and (resolved == exp or is_relative_to(resolved, exp)):
-            return True
-        if fnmatch.fnmatch(text, pattern) or fnmatch.fnmatch(posix, pattern.replace("\\", "/")):
-            return True
-        if fnmatch.fnmatch(path.name, pattern):
-            return True
-        try:
-            if any(fnmatch.fnmatch(part, pattern) for part in resolved.parts):
-                return True
-        except Exception:
-            pass
-    return False
+        text = os.path.normcase(resolved)
+        return any(pattern.match(text) for pattern in self._full)
+
+    def match(self, path: Path) -> bool:
+        """Return whether ``path``, or the file behind it if it is a link, is excluded."""
+        resolved = resolve_path(path)
+        return self.match_entry(resolved, path.name) or self.match_folder(resolved)
+
+    def _match_name(self, name: str) -> bool:
+        name = os.path.normcase(name)
+        return any(pattern.match(name) for pattern in self._names)
+
+
+def _compile(pattern: str) -> re.Pattern[str]:
+    return re.compile(fnmatch.translate(os.path.normcase(pattern)))
 
 
 def discover_sources(
@@ -244,19 +266,20 @@ def walk_inventory(
     sources are added to ``folders``.
     """
     home = home or Path.home()
+    rules = ExcludeRules(excludes, dest=dest)
     items: list[InventoryItem] = []
     skipped = 0
 
-    def add_folder(path: Path, root: Path, prefix: str) -> None:
+    def add_folder(path: Path, relpath: str) -> None:
         if folders is None:
             return
         try:
-            found = path.stat() if path == root else path.lstat()
+            found = path.lstat()
         except OSError:
             return  # os.walk reports it
         if stat.S_ISDIR(found.st_mode):
-            relpath = PurePosixPath(archive_relpath(root, path, prefix, home=home))
-            folders.append(FolderRecord(str(relpath), found.st_mode, found.st_mtime_ns))
+            relpath = str(PurePosixPath(relpath))
+            folders.append(FolderRecord(relpath, found.st_mode, found.st_mtime_ns))
 
     def skip(path: Path, root: Path, prefix: str, error: OSError) -> None:
         nonlocal skipped
@@ -276,7 +299,8 @@ def walk_inventory(
             continue
         if root.is_file() or root.is_symlink():
             try:
-                items.append(_item_for(root, root, prefix, home))
+                relpath = archive_relpath(root, root, prefix, home=home)
+                items.append(_item_for(root, relpath, root.lstat()))
             except OSError as exc:
                 skip(root, root, prefix, exc)
             continue
@@ -289,42 +313,61 @@ def walk_inventory(
             device = _device_of(root)
         except OSError:
             device = None  # os.walk reports it
-        add_folder(root, root, prefix)
+        add_folder(root, archive_relpath(root, root, prefix, home=home))
         for dirpath, dirnames, filenames in os.walk(root, onerror=skip_folder, followlinks=False):
             current = Path(dirpath)
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if not is_excluded(current / name, excludes, dest=dest)
-            ]
+            # Only Windows enters folders behind a link, if it is a junction.
+            resolved = resolve_path(current) if os.name == "nt" else current
+            # Only links in such a folder can lead to a place that is not excluded.
+            folder_excluded = rules.match_folder(resolved)
+            dirnames[:] = [name for name in dirnames if not rules.match(current / name)]
             if mounted is not None and device is not None:
                 elsewhere = [name for name in dirnames if _is_mounted(current / name, device)]
                 mounted.extend(current / name for name in elsewhere)
                 dirnames[:] = [name for name in dirnames if name not in elsewhere]
+            location = _location_of(current, root, prefix, home)
             for name in dirnames:
-                add_folder(current / name, root, prefix)
+                add_folder(current / name, location(name))
             for name in filenames:
                 path = current / name
-                if is_excluded(path, excludes, dest=dest):
-                    continue
                 try:
-                    items.append(_item_for(path, root, prefix, home))
+                    found = path.lstat()
                 except OSError as exc:
-                    skip(path, root, prefix, exc)
+                    if not rules.match(path):
+                        skip(path, root, prefix, exc)
+                    continue
+                if stat.S_ISLNK(found.st_mode):
+                    excluded = rules.match(path)
+                else:
+                    excluded = folder_excluded or rules.match_entry(resolved / name, name)
+                if excluded:
+                    continue
+                items.append(_item_for(path, location(name), found))
     items.sort(key=lambda item: item.relpath)
     return items, skipped
 
 
-def _item_for(path: Path, source_root: Path, prefix: str, home: Path) -> InventoryItem:
-    found = path.lstat()
-    rel = archive_relpath(source_root, path, prefix, home=home)
+def _location_of(
+    folder: Path, source_root: Path, prefix: str, home: Path
+) -> Callable[[str], str]:
+    """Return a function that gives the path in the backup for each name in ``folder``.
+
+    This is the same as ``archive_relpath``, but the folder is only resolved once.
+    """
+    start = archive_relpath(source_root, folder / "x", prefix, home=home)[:-1]
+    if prefix in {HOME_PREFIX, ETC_PREFIX}:
+        return lambda name: start + name
+    return lambda name: start + name.replace("\\", "/")
+
+
+def _item_for(path: Path, relpath: str, found: os.stat_result) -> InventoryItem:
     return InventoryItem(
-        relpath=rel,
+        relpath=relpath,
         abs_path=path,
         size=int(found.st_size),
         mtime_ns=int(getattr(found, "st_mtime_ns", int(found.st_mtime * 1_000_000_000))),
         mode=int(found.st_mode),
-        is_symlink=path.is_symlink(),
+        is_symlink=stat.S_ISLNK(found.st_mode),
     )
 
 

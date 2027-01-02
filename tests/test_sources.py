@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from operatingsystembackup.errors import InaccessibleSourceError
-from operatingsystembackup.sources import discover_sources, is_excluded, merge_excludes, merge_source_lists
+from operatingsystembackup.sources import (
+    ExcludeRules,
+    discover_sources,
+    merge_excludes,
+    merge_source_lists,
+)
 
 
 def test_merge_cli_overrides_config():
@@ -28,4 +33,4 @@ def test_dest_excluded(tmp_path):
     dest.mkdir()
     nested = dest / "file"
     nested.write_text("x", encoding="utf-8")
-    assert is_excluded(nested, [], dest=dest)
+    assert ExcludeRules([], dest=dest).match(nested)
