@@ -1,19 +1,19 @@
 [Unit]
 Description=OperatingSystemBackup incremental file backup
 Documentation=https://github.com/NovrusShehaj/LinuxMintBackup
-# User sessions often lack network-online.target. Uncomment for S3/cloud:
-# After=network-online.target
-# Wants=network-online.target
+# If the destination is on another drive, please uncomment this line and use its mount point.
+# Without it, a backup can go to the empty folder while the drive is not connected.
+# AssertPathIsMountPoint=/mnt/backup
 
 [Service]
 Type=oneshot
-# Backups of a full home directory can run much longer than the 90s oneshot default.
-TimeoutStartSec=6h
+# A oneshot service has no time limit by default. The first backup can take many hours.
+TimeoutStartSec=infinity
 Nice=10
 IOSchedulingClass=idle
 WorkingDirectory=%h
 
-# systemd user PATH does not include pip --user (~/.local/bin) by default.
+# systemd user PATH does not include pipx / ~/.local/bin by default.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 
@@ -28,6 +28,3 @@ ExecStart=%h/.local/bin/osbackup --config %E/operatingsystembackup/config.json b
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=osbackup
-
-[Install]
-WantedBy=default.target

@@ -16,7 +16,7 @@ These files live next to this README:
 ## Prerequisites
 
 1. Python 3.10+ and `osbackup` on the account that will run the timer
-   (`python3 -m pip install --user -e .` from a clone, or an equivalent venv).
+   (`sudo apt install pipx`, then `pipx install .` in a clone, or a venv).
 2. A validated config at `~/.config/operatingsystembackup/config.json`
    (`osbackup config init`, then edit `destination` / sources).
 3. A dry run that succeeds:
@@ -27,6 +27,15 @@ These files live next to this README:
 
 Leave `logging.file` unset in that config if you want journal-only output.
 A file path there writes a second copy; it does not replace the journal.
+
+If the destination is on another drive, uncomment `AssertPathIsMountPoint=` in
+the service and set it to that drive's mount point. Otherwise a backup can
+write into the empty folder on the internal disk while the drive is unmounted.
+
+ZIP and cloud destinations keep the whole incremental chain until you start a
+new one with `--full`. This timer never does that by itself; run
+`osbackup --config … backup --full --yes` from time to time (for example once
+a month) if you use those destinations.
 
 ## Install
 
@@ -45,15 +54,24 @@ systemctl --user list-timers --all
 ```
 
 `enable --now` starts the **timer**, not an immediate backup. Trigger one
-manually with `systemctl --user start osbackup.service`.
+manually with `systemctl --user start osbackup.service`. Enable the timer, not
+the service: the service has no `[Install]` section on purpose.
+
+To cancel a running backup without disabling the schedule:
+
+```bash
+systemctl --user stop osbackup.service
+```
 
 ## Linger (run while logged out)
 
 User timers stop when the last session ends unless lingering is enabled:
 
 ```bash
-sudo loginctl enable-linger "$USER"
+loginctl enable-linger "$USER"
 ```
+
+If that is refused, run the same command with `sudo`.
 
 ## Logs
 

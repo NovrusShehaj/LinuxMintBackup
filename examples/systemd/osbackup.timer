@@ -1,7 +1,6 @@
 [Unit]
 Description=Scheduled OperatingSystemBackup (daily)
 Documentation=https://github.com/NovrusShehaj/LinuxMintBackup
-Requires=osbackup.service
 
 [Timer]
 Unit=osbackup.service

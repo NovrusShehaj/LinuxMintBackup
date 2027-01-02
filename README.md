@@ -167,6 +167,8 @@ Copy `osbackup.service` and `osbackup.timer` to `~/.config/systemd/user/`, adjus
 
 `osbackup backup --config …` is rejected by argparse; put `--config` before `backup`.
 
+ZIP and cloud destinations keep the whole incremental chain until you start a new one with `--full`. The timer never does that by itself; run `--full` from time to time (for example once a month) if you use those destinations.
+
 ## Detection and overrides
 
 `osbackup detect` reads `platform.system()` and Linux `/etc/os-release`. Flags `--platform` / `--family` / `--distro` always win over detection. Config `default_family` / `default_distro` apply only when detection fails.
