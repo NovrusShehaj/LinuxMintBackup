@@ -147,6 +147,7 @@ def diff_against_parent(
     added: list[InventoryItem] = []
     changed: list[InventoryItem] = []
     unchanged: list[InventoryItem] = []
+    touched: list[InventoryItem] = []
 
     for item in current:
         previous = parent_index.get(item.relpath)
@@ -179,6 +180,8 @@ def diff_against_parent(
         ):
             item.status = "unchanged"
             unchanged.append(item)
+            if not meta_same:
+                touched.append(item)
         else:
             item.status = "changed"
             changed.append(item)
@@ -199,6 +202,7 @@ def diff_against_parent(
         changed=changed,
         deleted=deleted,
         unchanged=unchanged,
+        touched=touched,
         kept=kept,
         unreadable=unreadable,
     )
@@ -220,7 +224,7 @@ def leave_out_missed(
 ) -> None:
     """Correct ``diff`` for files that could not be stored after the comparison."""
     paths = {item.relpath for item in [*missed.gone, *missed.unreadable]}
-    for items in (diff.added, diff.changed, diff.unchanged):
+    for items in (diff.added, diff.changed, diff.unchanged, diff.touched):
         items[:] = [item for item in items if item.relpath not in paths]
     for item in missed.gone:
         if item.relpath in parent_index:
@@ -251,6 +255,8 @@ def records_for_manifest(diff: DiffResult, *, kind: str) -> list[FileRecord]:
         records.append(_item_record(item, "added"))
     for item in diff.changed:
         records.append(_item_record(item, "changed"))
+    for item in diff.touched:
+        records.append(_item_record(item, "unchanged"))
     records.extend(diff.deleted)
     return records
 

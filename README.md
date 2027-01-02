@@ -122,7 +122,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Files and folders that cannot be read, for example without `sudo`, do not stop the backup. They are skipped with a warning, and the last version that could be read is kept if an earlier backup in the chain has one.
 - Files that are deleted while a backup is running are left out of it. If a whole source is moved or disconnected, for example an external drive, the backup stops with an error and is not saved, because all files would look deleted otherwise.
 - rsync stays on the file system of each source. A folder inside a source where another drive or a network share is mounted is skipped with a warning. To back it up, add it as its own source next to the others. To hide the warning, exclude the folder. ZIP, cloud and copy backups include mounted folders.
-- Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted. Full backups list every file (via `files.jsonl`).
+- Manifest schema version `1`. Incremental manifests list added/changed/deleted; unchanged files are counted, and only listed if their permissions or date changed. Full backups list every file (via `files.jsonl`).
 - Retention (`incremental.retention_max_backups`, default 14, optional `retention_max_days`) deletes oldest **chains** (a full backup and the incrementals that need it), never a middle incremental, and never the destination root. Only snapshot directories that match OperatingSystemBackup ids are removed.
 
 Interrupted runs can leave `partial-*` directories or `*.zip.partial` files. The next run will not use a partial as a parent, and an existing complete backup remains available. For ZIP backups, a leftover sidecar without a readable published archive is ignored. If interruption occurs after a ZIP is published but before its sidecars are written, the valid embedded manifest still makes the archive discoverable. If a needed parent ZIP is missing or invalid, or its file list does not match its manifest counts, the next run falls back to a full backup. This metadata recovery is not an exhaustive content-integrity check of every archived file.
@@ -195,6 +195,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 - No full-disk image
 - Windows incremental without rsync is copy + hardlink
 - Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/<name>/…` depending on the source path). Sources outside home and `/etc` that have the same name are stored as `extra/<parent>-<id>/<name>/…`, so they cannot overwrite each other
+- Restoring a ZIP or cloud backup sets the permissions and dates of files, but not the owner, and folders get default permissions. Files belong to the user who runs the restore, so please run it without `sudo` for your own files
 - Restoring a drive backup skips sockets, named pipes and devices with a warning. If a file cannot be read, everything else is restored and the command ends with an error that lists it
 - No AUR helper inventory
 - Dry-run does not execute rsync (it reports the file diff and planned path)

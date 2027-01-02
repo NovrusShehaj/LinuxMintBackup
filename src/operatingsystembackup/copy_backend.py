@@ -105,10 +105,16 @@ def materialize(
         return missed
     for item in [*diff.added, *diff.changed]:
         _store(item, dest_root / item.relpath, missed)
+    # A hardlink would keep the old permissions.
+    touched = {item.relpath for item in diff.touched}
     for item in diff.unchanged:
         parent_file = parent_root / item.relpath
         target = dest_root / item.relpath
-        if not item.is_symlink and snapshot_has(item, parent_file):
+        if (
+            not item.is_symlink
+            and item.relpath not in touched
+            and snapshot_has(item, parent_file)
+        ):
             hardlink_or_copy(parent_file, target)
         else:
             _store(item, target, missed)
