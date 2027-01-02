@@ -292,12 +292,14 @@ def _find_missing(destination, manifest: Manifest, snapshot: Path) -> str:
     ]
     if missing:
         # A drive can store the same name with other characters, for example "e" and an accent.
-        stored = {
-            unicodedata.normalize("NFC", Path(folder, name).relative_to(snapshot).as_posix())
-            for folder, names, files in os.walk(snapshot)
-            for name in (*names, *files)
-        }
-        missing = [path for path in missing if unicodedata.normalize("NFC", path) not in stored]
+        # Names in the list do not count, because both names can also be different files.
+        stored = (
+            Path(folder, name).relative_to(snapshot).as_posix()
+            for folder, _names, files in os.walk(snapshot)
+            for name in files
+        )
+        renamed = {unicodedata.normalize("NFC", path) for path in stored if path not in records}
+        missing = [path for path in missing if unicodedata.normalize("NFC", path) not in renamed]
     if not missing:
         return ""
     return (

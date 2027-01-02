@@ -21,6 +21,7 @@ from operatingsystembackup.errors import (
 from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, resolve_path, short_list
 from operatingsystembackup.incremental import (
     apply_retention,
+    children_first,
     diff_against_parent,
     leave_out_kept,
     leave_out_missed,
@@ -212,6 +213,8 @@ def run_backup(
             )
         )
     estimate = estimate_bytes(items)
+    if is_drive and not request.dry_run:
+        dest.finish_deletions()  # this can free the space that the backup needs
     space_path = dest_path
     if request.destination_type == "zip-home":
         space_path = dest.directory
@@ -467,8 +470,7 @@ def run_backup(
         log.warning("retention skipped: %s", exc)
         doomed = []
     for chain in doomed:
-        # The newest comes first. If this stops, no backup is left without its parent.
-        for summary in sorted(chain, key=lambda summary: summary.timestamp, reverse=True):
+        for summary in children_first(chain):
             if summary.backup_id == backup_id:
                 continue
             try:

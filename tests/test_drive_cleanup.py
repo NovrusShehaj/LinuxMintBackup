@@ -19,7 +19,8 @@ from operatingsystembackup.destinations import local
 from operatingsystembackup.destinations.local import DELETING_PREFIX, LocalDriveDestination
 from operatingsystembackup.destinations.zip_home import ZipHomeDestination
 from operatingsystembackup.errors import OSBackupError
-from operatingsystembackup.models import BackupRequest
+from operatingsystembackup.incremental import children_first
+from operatingsystembackup.models import BackupRequest, ManifestSummary
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
 from operatingsystembackup.rsync_backend import probe
@@ -268,6 +269,30 @@ def test_incremental_backups_are_deleted_before_their_parent(tmp_path, monkeypat
     assert deleted == chain[::-1]
 
 
+def test_parent_is_deleted_last_if_the_clock_was_set_back():
+    def item(backup_id, timestamp, parent_id):
+        kind = "incremental" if parent_id else "full"
+        return ManifestSummary(backup_id, timestamp, kind, parent_id, "complete", "external", "/x")
+
+    chain = [item("full", "03", None), item("first", "01", "full"), item("second", "02", "first")]
+    assert [entry.backup_id for entry in children_first(chain)] == ["second", "first", "full"]
+    unusual = [item("a", "01", "b"), item("b", "02", "a")]
+    assert len(children_first(unusual)) == 2
+
+
+def test_leftovers_are_deleted_before_the_free_space_is_checked(copies, monkeypatch):
+    copies.add("file")
+    copies.run()
+    leftover = copies.destination.container / f"{DELETING_PREFIX}old"
+    (leftover / "folder").mkdir(parents=True)
+    monkeypatch.setattr(
+        backup_engine, "free_bytes", lambda path: 0 if leftover.exists() else 10**12
+    )
+    copies.run()
+    assert not leftover.exists()
+    assert len(copies.listed()) == 2
+
+
 @normal_user
 def test_unfinished_backup_with_a_read_only_folder_is_deleted(copies, monkeypatch):
     def fail(items, staging, **options):
@@ -301,6 +326,22 @@ def test_missing_files_of_a_backup_are_reported(drive):
     # A drive of macOS stores an accent as its own character.
     (data / "caf\u00e9").rename(data / "cafe\u0301")
     restore(drive.destination, backup.backup_id, drive.target)
+
+
+@pytest.mark.skipif(sys.platform in {"win32", "darwin"}, reason="needs a Linux file system")
+def test_two_names_that_look_the_same_are_two_files(copies):
+    names = ("caf\u00e9", "cafe\u0301")
+    for name in names:
+        copies.add(name, name)
+    backup = copies.run()
+    data = backup.destination / "extra" / "data"
+    restore(copies.destination, backup.backup_id, copies.target)
+    for name in names:
+        content = (data / name).read_bytes()
+        (data / name).unlink()
+        with pytest.raises(OSBackupError, match=r"1 file\(s\)"):
+            restore(copies.destination, backup.backup_id, copies.target)
+        (data / name).write_bytes(content)
 
 
 def test_incomplete_folder_of_an_older_version_is_mentioned(copies):

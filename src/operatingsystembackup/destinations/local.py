@@ -181,7 +181,6 @@ class LocalDriveDestination:
 
     def prepare_backup(self, backup_id: str, *, stamp: str) -> StagingLocation:
         ensure_dir(self.container)
-        self._finish_deletions()
         partial = self.container / f"partial-{backup_id}"
         if partial.exists():
             self._delete_tree(partial)
@@ -224,7 +223,7 @@ class LocalDriveDestination:
                 _delete_read_only_files(tree, self._snapshots())
             shutil.rmtree(tree)
 
-    def _finish_deletions(self) -> None:
+    def finish_deletions(self) -> None:
         """Delete what is left of old backups, also from an earlier run that was interrupted."""
         for tree in sorted(self.container.glob(f"{DELETING_PREFIX}*")):
             try:
@@ -338,4 +337,4 @@ class LocalDriveDestination:
         log.info("retention deleting %s", resolved)
         # From here on it is not in the list anymore, even if the deletion is interrupted.
         os.rename(resolved, container / f"{DELETING_PREFIX}{resolved.name}")
-        self._finish_deletions()
+        self.finish_deletions()

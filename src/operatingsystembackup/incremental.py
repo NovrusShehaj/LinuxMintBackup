@@ -273,6 +273,23 @@ def _item_record(item: InventoryItem, status: str) -> FileRecord:
     )
 
 
+def children_first(chain: list[ManifestSummary]) -> list[ManifestSummary]:
+    """Return ``chain`` in the order to delete it.
+
+    If the deletion stops, no backup is left without its parent. Timestamps are
+    not enough for this, because the clock of a computer can be set back.
+    """
+    parents = {item.backup_id: item.parent_id for item in chain}
+
+    def depth(item: ManifestSummary) -> int:
+        count, parent = 0, item.parent_id
+        while parent in parents and count < len(chain):
+            count, parent = count + 1, parents[parent]
+        return count
+
+    return sorted(chain, key=depth, reverse=True)
+
+
 def apply_retention(
     history: list[ManifestSummary],
     *,
