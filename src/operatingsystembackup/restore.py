@@ -9,6 +9,7 @@ import shutil
 import stat
 import unicodedata
 import zipfile
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -113,23 +114,56 @@ def _prepare_folder(folder: Path, target: Path, restored: _Restored) -> None:
         restored.new_folders.add(path)
 
 
+def _renamed_files(manifest: Manifest, stored: list[str]) -> dict[str, list[FileRecord]]:
+    """Return the files of a ZIP from an older version, by their name in it.
+
+    Older versions replaced each backslash, so the file ``a\\b`` became ``b`` in a
+    folder ``a``. The list of the backup still has the right name. A file that
+    really is ``a/b`` is also returned, because both are in the ZIP.
+    """
+    if any("\\" in name for name in stored):
+        return {}
+    renamed: dict[str, list[FileRecord]] = defaultdict(list)
+    for record in sorted(manifest.files, key=lambda record: record.path):
+        # An incremental backup also lists files with new permissions, without their content.
+        if record.status in {"added", "changed"} or manifest.kind == "full":
+            names = record.path.replace("\\", "/").split("/")
+            renamed["/".join(name for name in names if name not in {"", "."})].append(record)
+    return renamed
+
+
+def _original_name(info: zipfile.ZipInfo, renamed: dict[str, list[FileRecord]]) -> str:
+    records = renamed.get(info.filename)
+    if not records:
+        return info.filename
+    same_size = (record for record in records if record.size == info.file_size)
+    record = next(same_size, records[0])
+    if len(records) > 1:
+        records.remove(record)  # the next file with this name is another one
+    return record.path
+
+
 def extract_zip(
-    archive: Path, target: Path, restored: _Restored | None = None, *, dry_run: bool = False
+    archive: Path,
+    target: Path,
+    restored: _Restored | None = None,
+    *,
+    manifest: Manifest | None = None,
+    dry_run: bool = False,
 ) -> None:
     """Extract ``archive``, and add what was written to ``restored``.
 
     Only the current user can read new files and folders until their permissions
-    are set.
+    are set. With the ``manifest``, files get their names from its list.
     """
     restored = restored or _Restored()
     try:
         with zipfile.ZipFile(archive) as zf:
+            renamed = _renamed_files(manifest, zf.namelist()) if manifest else {}
             for info in zf.infolist():
-                name = info.filename.replace("\\", "/")
-                if name.endswith("/"):
+                if info.filename.endswith("/") or info.filename.startswith("OSBACKUP/"):
                     continue
-                if name.startswith("OSBACKUP/"):
-                    continue
+                name = validate_arcname(_original_name(info, renamed))
                 dest = safe_extract_path(target, name)
                 if dry_run:
                     continue
@@ -268,8 +302,8 @@ def _apply_backup(
     apply_deletions(target, manifest.files, dry_run=dry_run)
     for record in manifest.files:
         if record.status == "deleted":
-            restored.modes.pop(record.path, None)
-    extract_zip(archive, target, restored, dry_run=dry_run)
+            restored.modes.pop(validate_arcname(record.path), None)
+    extract_zip(archive, target, restored, manifest=manifest, dry_run=dry_run)
 
 
 def _find_missing(destination, manifest: Manifest, snapshot: Path) -> str:
@@ -348,7 +382,7 @@ def restore(
             _restore_details(
                 target,
                 restored,
-                reconstruct_inventory(chain),
+                {validate_arcname(path): file for path, file in reconstruct_inventory(chain).items()},
                 folders,
                 from_windows=manifest.platform.get("os") == "windows",
             )

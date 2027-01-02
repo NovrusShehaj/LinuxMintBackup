@@ -123,7 +123,7 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
             return f"{ETC_PREFIX}/{rel_etc.as_posix()}"
         except ValueError:
             return f"{ETC_PREFIX}/{rel_s}"
-    return f"{prefix}/{rel_s}".replace("\\", "/")
+    return f"{prefix}/{rel_s}"
 
 
 _SEPARATOR = re.compile(r"[/\\]" if os.name == "nt" else "/")
@@ -508,9 +508,7 @@ def _location_of(
     This is the same as ``archive_relpath``, but the folder is only resolved once.
     """
     start = archive_relpath(source_root, folder / "x", prefix, home=home)[:-1]
-    if prefix in {HOME_PREFIX, ETC_PREFIX}:
-        return lambda name: start + name
-    return lambda name: start + name.replace("\\", "/")
+    return lambda name: start + name
 
 
 def _item_for(path: Path, relpath: str, found: os.stat_result) -> InventoryItem:
