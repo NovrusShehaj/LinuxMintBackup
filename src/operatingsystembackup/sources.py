@@ -125,8 +125,31 @@ def archive_relpath(source_root: Path, file_path: Path, prefix: str, *, home: Pa
     return f"{prefix}/{rel_s}".replace("\\", "/")
 
 
+# rsync also compares the name of each file with an exclude like this. It reads
+# all other excludes in its own way, for example a full path starts at the source.
+_SAME_FOR_RSYNC = re.compile(r"[^/\\\[\]?!+-][^/\\\[\]?]*")
+
+
 def expand_excludes(excludes: list[str]) -> list[str]:
-    return [str(Path(item).expanduser()) if item.startswith("~") else item for item in excludes]
+    return [_expand_exclude(item) for item in excludes]
+
+
+def _expand_exclude(pattern: str) -> str:
+    """Replace ``~`` or ``~user`` at the start of ``pattern`` with the home folder.
+
+    Names can also start with ``~``, for example ``~$*`` for the temporary files
+    of Microsoft Office. They stay as they are if there is no such user.
+    """
+    if not pattern.startswith("~"):
+        return pattern
+    user = Path(pattern).parts[0]
+    if user != "~":
+        try:
+            if not Path(user).expanduser().is_dir():
+                return pattern
+        except (OSError, RuntimeError, ValueError):
+            return pattern
+    return str(Path(pattern).expanduser())
 
 
 def _resolve_folder(path: Path) -> Path:
@@ -149,14 +172,19 @@ class ExcludeRules:
         self._paths: set[Path] = set() if dest is None else {resolve_path(dest)}
         self._full: list[re.Pattern[str]] = []
         self._names: list[re.Pattern[str]] = []
+        self._rsync: list[re.Pattern[str]] = []
         for raw in excludes:
             if not raw:
                 continue
-            pattern = str(Path(raw).expanduser()) if raw.startswith("~") else raw
+            pattern = _expand_exclude(raw)
             if not any(ch in pattern for ch in "*?[]"):
                 with suppress(OSError, ValueError):
-                    self._paths.add(resolve_path(pattern))
+                    # A "~" that is still there is part of a name.
+                    is_name = pattern.startswith("~")
+                    self._paths.add(resolve_path(Path.cwd() / pattern if is_name else pattern))
             self._names.append(_compile(pattern))
+            if _SAME_FOR_RSYNC.fullmatch(pattern):
+                self._rsync.append(self._names[-1])
             self._full.append(_compile(pattern))
             if "\\" in pattern:
                 self._full.append(_compile(pattern.replace("\\", "/")))
@@ -178,6 +206,11 @@ class ExcludeRules:
         """Return whether ``path``, or the file behind it if it is a link, is excluded."""
         resolved = resolve_path(path)
         return self.match_entry(resolved, path.name) or self.match_folder(resolved)
+
+    def rsync_excludes(self, name: str) -> bool:
+        """Return whether rsync excludes each file and folder with this name by itself."""
+        name = os.path.normcase(name)
+        return any(pattern.match(name) for pattern in self._rsync)
 
     def _match_name(self, name: str) -> bool:
         name = os.path.normcase(name)
@@ -257,13 +290,15 @@ def walk_inventory(
     unreadable: list[UnreadablePath] | None = None,
     mounted: list[Path] | None = None,
     folders: list[FolderRecord] | None = None,
+    excluded: list[Path] | None = None,
 ) -> tuple[list[InventoryItem], int]:
     """List the files of all sources, and count what had to be skipped.
 
     Files and folders that cannot be read are added to ``unreadable``. With
     ``mounted``, folders on another file system than their source are added to it
     and are not listed, because rsync does not enter them. All folders of the
-    sources are added to ``folders``.
+    sources are added to ``folders``. Files and folders that rsync would not
+    exclude by itself are added to ``excluded``.
     """
     home = home or Path.home()
     rules = ExcludeRules(excludes, dest=dest)
@@ -280,6 +315,10 @@ def walk_inventory(
         if stat.S_ISDIR(found.st_mode):
             relpath = str(PurePosixPath(relpath))
             folders.append(FolderRecord(relpath, found.st_mode, found.st_mtime_ns))
+
+    def exclude(path: Path) -> None:
+        if excluded is not None and not rules.rsync_excludes(path.name):
+            excluded.append(path)
 
     def skip(path: Path, root: Path, prefix: str, error: OSError) -> None:
         nonlocal skipped
@@ -320,7 +359,10 @@ def walk_inventory(
             resolved = resolve_path(current) if os.name == "nt" else current
             # Only links in such a folder can lead to a place that is not excluded.
             folder_excluded = rules.match_folder(resolved)
-            dirnames[:] = [name for name in dirnames if not rules.match(current / name)]
+            left_out = {name for name in dirnames if rules.match(current / name)}
+            for name in left_out:
+                exclude(current / name)
+            dirnames[:] = [name for name in dirnames if name not in left_out]
             if mounted is not None and device is not None:
                 elsewhere = [name for name in dirnames if _is_mounted(current / name, device)]
                 mounted.extend(current / name for name in elsewhere)
@@ -333,14 +375,17 @@ def walk_inventory(
                 try:
                     found = path.lstat()
                 except OSError as exc:
-                    if not rules.match(path):
+                    if rules.match(path):
+                        exclude(path)
+                    else:
                         skip(path, root, prefix, exc)
                     continue
                 if stat.S_ISLNK(found.st_mode):
-                    excluded = rules.match(path)
+                    is_excluded = rules.match(path)
                 else:
-                    excluded = folder_excluded or rules.match_entry(resolved / name, name)
-                if excluded:
+                    is_excluded = folder_excluded or rules.match_entry(resolved / name, name)
+                if is_excluded:
+                    exclude(path)
                     continue
                 items.append(_item_for(path, location(name), found))
     items.sort(key=lambda item: item.relpath)

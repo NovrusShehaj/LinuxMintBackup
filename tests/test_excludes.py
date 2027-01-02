@@ -1,0 +1,254 @@
+"""Excludes work in the same way for every type of backup, also if they start with ``~``."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from operatingsystembackup import backup_engine, rsync_backend
+from operatingsystembackup.backup_engine import run_backup
+from operatingsystembackup.destinations.local import LocalDriveDestination
+from operatingsystembackup.destinations.zip_home import ZipHomeDestination
+from operatingsystembackup.errors import OSBackupError
+from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
+from operatingsystembackup.models import BackupRequest
+from operatingsystembackup.platforms.macos import MacOSAdapter
+from operatingsystembackup.restore import restore
+from operatingsystembackup.rsync_backend import RsyncCapabilities, probe, sync_sources
+from operatingsystembackup.sources import expand_excludes, walk_inventory
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows does not allow these names")
+FILES = {"Downloads/big", "docs/a.txt", "docs/b.tmp", "docs/~$a.docx", "docs/inner/c.txt", "~t"}
+
+
+class Backup:
+    def __init__(self, tmp_path: Path, monkeypatch, kind: str) -> None:
+        self.home = tmp_path / "me"
+        self.kind = kind
+        self.root = tmp_path / "backups"
+        self.target = tmp_path / "out"
+        self.root.mkdir()
+        monkeypatch.setenv("HOME", str(self.home))
+        monkeypatch.setenv("USERPROFILE", str(self.home))
+        monkeypatch.setattr(backup_engine, "_use_rsync", lambda adapter: kind == "rsync")
+        for name in FILES:
+            self.add(name)
+
+    def add(self, name: str) -> None:
+        (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.home / name).write_text(name, encoding="utf-8")
+
+    def run(self, *excludes: str, dry_run: bool = False):
+        is_zip = self.kind == "zip"
+        request = BackupRequest(
+            destination_type="zip-home" if is_zip else "external",
+            destination=None if is_zip else self.root,
+            sources=[self.home],
+            excludes=[text.replace("{home}", str(self.home)) for text in excludes],
+            yes=True,
+            incremental=True,
+            dry_run=dry_run,
+            zip_dir=self.root if is_zip else None,
+            platform="macos",
+        )
+        return run_backup(request, {}, adapter=MacOSAdapter())
+
+    def left_out(self, *excludes: str) -> set[str]:
+        """Return what is missing in a new backup, and check that its list is correct."""
+        result = self.run(*excludes)
+        kind = ZipHomeDestination if self.kind == "zip" else LocalDriveDestination
+        destination = kind(self.root, sources=[self.home])
+        restore(destination, result.backup_id, self.target)
+        home = self.target / "home"
+        stored = {path.relative_to(home).as_posix() for path in home.rglob("*") if path.is_file()}
+        chain = load_parent_chain(result.backup_id, destination.open_manifest)
+        assert {f"home/{name}" for name in stored} == set(reconstruct_inventory(chain))
+        files = [path for path in self.home.rglob("*") if path.is_file()]
+        return {path.relative_to(self.home).as_posix() for path in files} - stored
+
+
+@pytest.fixture(params=["zip", "copy", "rsync"])
+def backup(tmp_path, monkeypatch, request) -> Backup:
+    if request.param == "rsync" and (os.name == "nt" or not probe().available):
+        pytest.skip("rsync is not available")
+    return Backup(tmp_path, monkeypatch, request.param)
+
+
+@pytest.fixture
+def rsync(tmp_path, monkeypatch) -> Backup:
+    if os.name == "nt" or not probe().available:
+        pytest.skip("rsync is not available")
+    return Backup(tmp_path, monkeypatch, "rsync")
+
+
+@pytest.mark.parametrize(
+    "exclude, expected",
+    [
+        ("~$*", {"docs/~$a.docx"}),
+        ("~t", {"~t"}),
+        ("~*", {"docs/~$a.docx", "~t"}),
+        ("~/~t", {"~t"}),
+        ("~/Downloads", {"Downloads/big"}),
+        ("~/Downloads/", {"Downloads/big"}),
+        ("~/docs/inner", {"docs/inner/c.txt"}),
+        ("~/docs/*.tmp", {"docs/b.tmp"}),
+        ("~/docs/~$*", {"docs/~$a.docx"}),
+        ("~", FILES),
+        ("{home}/Downloads", {"Downloads/big"}),
+        ("*/docs/*.t?t", {"docs/a.txt", "docs/inner/c.txt"}),
+        ("*.tmp", {"docs/b.tmp"}),
+    ],
+)
+def test_exclude_is_left_out_of_the_backup(backup, exclude, expected):
+    assert backup.left_out(exclude) == expected
+
+
+def test_default_excludes_are_left_out(backup, monkeypatch):
+    """The cache and the trash are full paths, which rsync did not exclude before."""
+    for name in (".cache/a", ".local/share/Trash/b", ".local/share/c"):
+        backup.add(name)
+    defaults = [str(backup.home / ".cache"), str(backup.home / ".local" / "share" / "Trash")]
+    monkeypatch.setattr(MacOSAdapter, "default_excludes", lambda self: defaults)
+    assert backup.left_out() == {".cache/a", ".local/share/Trash/b"}
+
+
+def test_new_exclude_is_not_kept_from_the_last_backup(backup):
+    assert backup.left_out() == set()
+    if backup.target.exists():
+        backup.target.rename(backup.target.with_name("first"))
+    assert backup.left_out("~/Downloads", "~$*") == {"Downloads/big", "docs/~$a.docx"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need special rights on Windows")
+def test_link_into_an_excluded_folder_is_left_out(rsync):
+    os.symlink(rsync.home / "Downloads" / "big", rsync.home / "docs" / "link")
+    result = rsync.run("~/Downloads")
+    assert not os.path.lexists(result.destination / "home" / "docs" / "link")
+    assert (result.destination / "home" / "docs" / "a.txt").is_file()
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "name, similar",
+    [
+        ("[ab]", "a"),
+        ("x*y", "x-y"),
+        ("what?", "whats"),
+        ("back\\slash", "backslash"),
+        ("back\\sl*sh", "back\\slash"),
+        ("# comment", "comment"),
+        ("- minus", "minus"),
+        ("two\nlines", "two"),
+        ("end ", "end"),
+        ("***", "star"),
+        ("caf\u00e9", "cafe"),
+    ],
+)
+def test_only_the_exact_path_is_left_out(rsync, tmp_path, name, similar):
+    source = tmp_path / "data"
+    for folder in (name, similar, f"below/{name}", f"below/{similar}"):
+        (source / folder).mkdir(parents=True)
+        (source / folder / "file").write_text("x", encoding="utf-8")
+    snapshot = tmp_path / "snapshot"
+    sync_sources([source], snapshot, [], excluded=[source / name, source / "below" / name / "file"])
+    stored = snapshot / "extra" / "data"
+    files = {path.parent.relative_to(stored).as_posix() for path in stored.rglob("file")}
+    assert files == {similar, f"below/{similar}"}
+
+
+def test_backup_has_no_files_of_its_own(rsync, monkeypatch):
+    """The folder for temporary files can be a part of the source."""
+    temporary = rsync.home / "tmp"
+    temporary.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temporary))
+    result = rsync.run("~/Downloads")
+    stored = result.destination / "home"
+    files = {path.relative_to(stored).as_posix() for path in stored.rglob("*") if path.is_file()}
+    assert files == FILES - {"Downloads/big"}
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="rsync is only used on Linux and macOS")
+def test_list_is_used_again_without_extended_attributes(tmp_path, monkeypatch):
+    """rsync runs a second time if it cannot store extended attributes."""
+    calls: list[tuple[bool, bytes | None]] = []
+
+    def run_rsync(cmd, *, allow_partial=True, stdin=None):
+        calls.append(("-X" in cmd and "--exclude-from=-" in cmd, stdin))
+        if "-X" in cmd:
+            raise OSBackupError("no extended attributes")
+        assert "--exclude-from=-" in cmd
+
+    monkeypatch.setattr(rsync_backend, "run_rsync", run_rsync)
+    caps = RsyncCapabilities(available=True, binary="rsync", xattrs=True)
+    sync_sources([tmp_path], tmp_path / "snapshot", [], caps=caps, excluded=[tmp_path / "a"])
+    assert calls == [(True, b"/a\0"), (False, b"/a\0")]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS only allows UTF-8 names")
+def test_name_that_is_not_text_is_left_out(rsync, tmp_path):
+    source = tmp_path / "data"
+    for name in (b"old-\xe9", b"old-\xe8"):
+        folder = source / os.fsdecode(name)
+        folder.mkdir(parents=True)
+        (folder / "file").write_text("x", encoding="utf-8")
+    sync_sources(
+        [source], tmp_path / "snapshot", [], excluded=[source / os.fsdecode(b"old-\xe9")]
+    )
+    stored = os.listdir(os.fsencode(tmp_path / "snapshot" / "extra" / "data"))
+    assert stored == [b"old-\xe8"]
+
+
+def test_rsync_only_gets_the_paths_that_it_needs(rsync):
+    """A list with thousands of temporary files would make rsync slow."""
+
+    def listed(*excludes: str) -> set[str]:
+        excluded: list[Path] = []
+        walk_inventory([rsync.home], expand_excludes(list(excludes)), excluded=excluded)
+        return {path.relative_to(rsync.home).as_posix() for path in excluded}
+
+    assert listed("*.tmp", "inner", "~$*") == set()
+    assert listed("*.tmp", "~/Downloads") == {"Downloads"}
+    assert listed("?t") == {"~t"}
+
+
+def test_dry_run_shows_the_exact_paths(rsync, monkeypatch):
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("operatingsystembackup")
+    monkeypatch.setattr(logger, "handlers", [handler])
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        rsync.run("~/Downloads", dry_run=True)
+    finally:
+        logger.setLevel(level)
+    (message,) = [text for text in messages if "would also exclude" in text]
+    assert re.search(r"1 path\(s\) exactly: \S+Downloads$", message)
+
+
+def test_home_of_another_user(tmp_path, monkeypatch):
+    folders = {"~": tmp_path / "me", "~other": tmp_path / "other", "~gone": tmp_path / "gone"}
+    (tmp_path / "other").mkdir()
+
+    def expanduser(path: Path) -> Path:
+        first, *rest = path.parts
+        if first.startswith("~") and first not in folders:
+            raise RuntimeError("Could not determine home directory.")
+        return folders.get(first, Path(first)).joinpath(*rest)
+
+    monkeypatch.setattr(Path, "expanduser", expanduser)
+    assert expand_excludes(["~/a", "~other/a", "~gone/a", "~nobody/a", "~$*", "a~"]) == [
+        str(tmp_path / "me" / "a"),
+        str(tmp_path / "other" / "a"),
+        "~gone/a",
+        "~nobody/a",
+        "~$*",
+        "a~",
+    ]

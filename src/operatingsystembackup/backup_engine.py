@@ -175,6 +175,7 @@ def run_backup(
     use_rsync = is_drive and _use_rsync(adapter)
     unreadable: list[UnreadablePath] = []
     folders: list[FolderRecord] = []
+    excluded: list[Path] = []
     mounted: list[Path] | None = [] if use_rsync and probe().one_file_system else None
     items, walk_skipped = walk_inventory(
         sources,
@@ -183,6 +184,7 @@ def run_backup(
         unreadable=unreadable,
         mounted=mounted,
         folders=folders,
+        excluded=excluded if use_rsync else None,
     )
     file_warnings: list[str] = []
     if mounted:
@@ -346,6 +348,10 @@ def run_backup(
                 link = (parent_snap / subdir) if parent_snap is not None else None
                 cmd = build_command(source, dest_dir, excludes, link_dest=link if link and link.is_dir() else None, dry_run=True)
                 log.info("would run: %s", " ".join(cmd))
+            if excluded:
+                log.info(
+                    "would also exclude %s path(s) exactly: %s", len(excluded), short_list(excluded)
+                )
         return BackupResult(
             backup_id=backup_id,
             kind=kind,
@@ -385,6 +391,7 @@ def run_backup(
                         excludes,
                         parent_snapshot=parent_snap,
                         dry_run=False,
+                        excluded=excluded,
                     )
                     store_new_permissions(diff.touched, staging.path)
                     missed = find_missed(items, staging.path)
