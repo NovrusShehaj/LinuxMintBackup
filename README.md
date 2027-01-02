@@ -119,6 +119,7 @@ Google Drive, OneDrive, and Dropbox are not implemented.
 - Local POSIX disk: rsync into a new snapshot directory with `--link-dest` pointing at the last **complete** snapshot (not a dangling `latest` on first run). `--link-dest` is omitted when there is no parent. `--delete` applies only inside that snapshot prefix, never to the backup root.
 - Local Windows / rsync-unavailable: copy added/changed files; `os.link` unchanged files from the parent snapshot when the volume allows it.
 - ZIP and cloud: full pack, then delta packs plus parent ids. Restore replays the chain and honors deletions.
+- Every ZIP and cloud backup has a list of all current folders (`OSBACKUP/folders.jsonl`), including empty ones. Copy backups create the same folders in the snapshot, and the owner always keeps access to them.
 - Files and folders that cannot be read, for example without `sudo`, do not stop the backup. They are skipped with a warning, and the last version that could be read is kept if an earlier backup in the chain has one.
 - Files that are deleted while a backup is running are left out of it. If a whole source is moved or disconnected, for example an external drive, the backup stops with an error and is not saved, because all files would look deleted otherwise.
 - rsync stays on the file system of each source. A folder inside a source where another drive or a network share is mounted is skipped with a warning. To back it up, add it as its own source next to the others. To hide the warning, exclude the folder. ZIP, cloud and copy backups include mounted folders.
@@ -195,7 +196,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 - No full-disk image
 - Windows incremental without rsync is copy + hardlink
 - Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/<name>/…` depending on the source path). Sources outside home and `/etc` that have the same name are stored as `extra/<parent>-<id>/<name>/…`, so they cannot overwrite each other
-- Restoring a ZIP or cloud backup sets the permissions and dates of files, but not the owner, and folders get default permissions. Files belong to the user who runs the restore, so please run it without `sudo` for your own files
+- Restoring a ZIP or cloud backup sets the permissions and dates of files and folders, but not the owner. Backups from older versions do not contain empty folders or the permissions of folders, so their folders get default permissions. Files belong to the user who runs the restore, so please run it without `sudo` for your own files
 - Restoring a drive backup skips sockets, named pipes and devices with a warning. If a file cannot be read, everything else is restored and the command ends with an error that lists it
 - No AUR helper inventory
 - Dry-run does not execute rsync (it reports the file diff and planned path)

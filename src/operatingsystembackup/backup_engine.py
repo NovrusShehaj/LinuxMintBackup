@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from operatingsystembackup import __app_name__
-from operatingsystembackup.copy_backend import keep_previous, materialize as copy_materialize
+from operatingsystembackup.copy_backend import keep_previous, materialize as copy_materialize, store_folders
 from operatingsystembackup.destinations import get_destination
 from operatingsystembackup.destinations.zip_home import pack_zip, split_packable, write_manifest_sidecar
 from operatingsystembackup.detect import detect
@@ -35,6 +35,7 @@ from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest
 from operatingsystembackup.models import (
     BackupRequest,
     BackupResult,
+    FolderRecord,
     InventoryItem,
     Manifest,
     MissedFiles,
@@ -171,6 +172,7 @@ def run_backup(
     is_drive = request.destination_type in {"internal", "external"}
     use_rsync = is_drive and _use_rsync(adapter)
     unreadable: list[UnreadablePath] = []
+    folders: list[FolderRecord] = []
     mounted: list[Path] | None = [] if use_rsync and probe().one_file_system else None
     items, walk_skipped = walk_inventory(
         sources,
@@ -178,6 +180,7 @@ def run_backup(
         dest=dest_path if dest_path is not None else getattr(dest, "directory", None),
         unreadable=unreadable,
         mounted=mounted,
+        folders=folders,
     )
     file_warnings: list[str] = []
     if mounted:
@@ -370,6 +373,7 @@ def run_backup(
                     missed = find_missed(items, staging.path)
                 except OSBackupError as exc:
                     log.warning("rsync failed (%s); falling back to copy backend", exc)
+                    use_rsync = False
                     missed = copy_materialize(
                         items,
                         staging.path,
@@ -399,6 +403,8 @@ def run_backup(
                     leave_out_kept(diff, missing)
                     manifest.files = records_for_manifest(diff, kind=kind)
                     manifest.counts = diff.counts
+            if not use_rsync:
+                store_folders(folders, staging.path)
             write_metadata(staging.path, packages)
             manifest.state = "complete"
             manifest.directory = str(staging.final_path or staging.path)
@@ -413,6 +419,7 @@ def run_backup(
                 file_items,
                 manifest=manifest,
                 on_missed=leave_out,
+                folders=folders,
                 metadata=packages.files,
                 compression=dest.compression,
             )
@@ -428,6 +435,7 @@ def run_backup(
                 file_items,
                 manifest=manifest,
                 on_missed=leave_out,
+                folders=folders,
                 metadata=packages.files,
             )
             dump_manifest(manifest, staging.path)

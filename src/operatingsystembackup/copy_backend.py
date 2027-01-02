@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -10,7 +11,13 @@ from pathlib import Path
 
 from operatingsystembackup.errors import OSBackupError
 from operatingsystembackup.fsutil import short_list
-from operatingsystembackup.models import DiffResult, FileRecord, InventoryItem, MissedFiles
+from operatingsystembackup.models import (
+    DiffResult,
+    FileRecord,
+    FolderRecord,
+    InventoryItem,
+    MissedFiles,
+)
 from operatingsystembackup.sources import hash_file, note_missed
 
 log = logging.getLogger("operatingsystembackup")
@@ -149,6 +156,27 @@ def keep_previous(
             log.debug("cannot keep the earlier version of %s", record.path, exc_info=True)
             missing.append(record)
     return missing
+
+
+def store_folders(folders: list[FolderRecord], dest_root: Path) -> None:
+    """Create all ``folders`` in a snapshot, and set their permissions and dates.
+
+    The owner always keeps access, because later backups have to read the
+    snapshot and delete it one day.
+    """
+    by_path = sorted(folders, key=lambda folder: folder.path)
+    for folder in by_path:
+        with contextlib.suppress(FileExistsError, NotADirectoryError):
+            (dest_root / folder.path).mkdir(parents=True, exist_ok=True)
+    for folder in reversed(by_path):  # a folder comes after its content
+        target = dest_root / folder.path
+        if target.is_symlink() or not target.is_dir():
+            continue
+        try:
+            os.utime(target, ns=(folder.mtime_ns, folder.mtime_ns))
+            target.chmod(stat.S_IMODE(folder.mode) & 0o1777 | 0o700)
+        except (OSError, OverflowError):
+            log.debug("cannot set the details of %s", target, exc_info=True)
 
 
 def _is_special(path: str) -> bool:

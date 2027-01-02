@@ -20,6 +20,7 @@ from operatingsystembackup.incremental import unique_zip_path, zip_stem
 from operatingsystembackup.manifest import MANIFEST_INNER_NAME, load_manifest, parse_manifest_data, summarize
 from operatingsystembackup.models import (
     FileRecord,
+    FolderRecord,
     InventoryItem,
     Manifest,
     ManifestSummary,
@@ -33,6 +34,7 @@ log = logging.getLogger("operatingsystembackup")
 
 DEFAULT_ZIP_DIRNAME = "osbackup-archives"
 INNER_FILES = "OSBACKUP/files.jsonl"
+INNER_FOLDERS = "OSBACKUP/folders.jsonl"
 
 
 class ZipHomeDestination:
@@ -270,6 +272,20 @@ def _require_complete_inventory(manifest: Manifest, archive: Path) -> None:
             )
 
 
+def read_zip_folders(archive: Path) -> list[FolderRecord]:
+    """Return the folders of a backup. Older backups do not have this list."""
+    import json
+
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            if INNER_FOLDERS not in zf.namelist():
+                return []
+            lines = zf.read(INNER_FOLDERS).decode("utf-8").splitlines()
+        return [FolderRecord.from_json(json.loads(line)) for line in lines]
+    except (zipfile.BadZipFile, zlib.error, KeyError, TypeError, ValueError) as exc:
+        raise ArchiveError(f"cannot read the folder list of {archive}: {exc}") from exc
+
+
 def read_zip_files(archive: Path) -> list[FileRecord]:
     try:
         manifest = read_zip_manifest(archive)
@@ -375,10 +391,11 @@ def pack_zip(
     *,
     manifest: Manifest,
     on_missed: Callable[[MissedFiles], None],
+    folders: list[FolderRecord],
     metadata: dict[str, str] | None = None,
     compression: int = zipfile.ZIP_DEFLATED,
 ) -> None:
-    """Write ``items`` and the manifest to a ZIP.
+    """Write ``items``, the manifest and the list of all folders to a ZIP.
 
     ``on_missed`` gets the files that could not be stored, and can still correct
     ``manifest``.
@@ -403,14 +420,18 @@ def pack_zip(
             on_missed(missed)
             slim = manifest.to_json()
             slim["files"] = []
-            jsonl = "".join(
-                json.dumps(record.to_json(), separators=(",", ":")) + "\n"
-                for record in manifest.files
-            )
+
+            def lines(records: list[FileRecord] | list[FolderRecord]) -> str:
+                return "".join(
+                    json.dumps(record.to_json(), separators=(",", ":")) + "\n"
+                    for record in records
+                )
+
             for name, content in sorted((metadata or {}).items()):
                 zf.writestr(validate_arcname(name), content)
             zf.writestr(MANIFEST_INNER_NAME, json.dumps(slim, indent=2) + "\n")
-            zf.writestr(INNER_FILES, jsonl)
+            zf.writestr(INNER_FILES, lines(manifest.files))
+            zf.writestr(INNER_FOLDERS, lines(folders))
     except zipfile.LargeZipFile as exc:
         raise ArchiveError(f"zip too large (ZIP64 required): {exc}") from exc
     except OSError as exc:

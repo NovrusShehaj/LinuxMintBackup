@@ -8,17 +8,21 @@ import os
 import shutil
 import stat
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from operatingsystembackup.copy_backend import copy_tree
-from operatingsystembackup.destinations.zip_home import validate_arcname
+from operatingsystembackup.destinations.zip_home import read_zip_folders, validate_arcname
 from operatingsystembackup.errors import ArchiveError, IncompatibleManifestError
 from operatingsystembackup.fsutil import short_list
 from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
-from operatingsystembackup.models import FileRecord, Manifest
+from operatingsystembackup.models import FileRecord, FolderRecord, Manifest
 from operatingsystembackup.sources import is_relative_to
 
 log = logging.getLogger("operatingsystembackup")
+
+# On Windows, Python 3.13 would block other users for good with 0o700.
+_PRIVATE_FOLDER = 0o777 if os.name == "nt" else 0o700
 
 
 def safe_extract_path(root: Path, member: str) -> Path:
@@ -63,16 +67,57 @@ def _remove_empty_folder(path: Path, name: str) -> None:
         os.rmdir(folder)
 
 
+@dataclass
+class _Restored:
+    """What a restore has written, to set the permissions and dates at the end."""
+
+    # The mode in the ZIP of each file.
+    modes: dict[str, int] = field(default_factory=dict)
+    new_folders: set[Path] = field(default_factory=set)
+    # Folders that were read-only before, with their permissions.
+    opened_folders: dict[Path, int] = field(default_factory=dict)
+
+
 def _open_private(path: Path, flags: int) -> int:
     return os.open(path, flags, 0o600)
 
 
-def extract_zip(archive: Path, target: Path, *, dry_run: bool = False) -> dict[str, int]:
-    """Extract ``archive``, and return the file modes that it contains.
+def _prepare_folder(folder: Path, target: Path, restored: _Restored) -> None:
+    """Create ``folder`` in ``target``, or make sure that it is writable.
 
-    Only the current user can read the new files until their permissions are set.
+    A folder that was restored before can be gone again, if it was a file in a
+    later backup of the chain.
     """
-    modes: dict[str, int] = {}
+    known = folder in restored.new_folders or folder in restored.opened_folders
+    if known and folder.is_dir():
+        return
+    missing: list[Path] = []
+    while not folder.exists():
+        missing.append(folder)
+        folder = folder.parent
+    if (
+        folder != target.resolve()
+        and folder.is_dir()
+        and not os.access(folder, os.W_OK | os.X_OK)
+    ):
+        permissions = stat.S_IMODE(folder.stat().st_mode)
+        with contextlib.suppress(PermissionError):  # it belongs to another user
+            folder.chmod(permissions | 0o700)
+            restored.opened_folders[folder] = permissions
+    for path in reversed(missing):
+        path.mkdir(mode=_PRIVATE_FOLDER)
+        restored.new_folders.add(path)
+
+
+def extract_zip(
+    archive: Path, target: Path, restored: _Restored | None = None, *, dry_run: bool = False
+) -> None:
+    """Extract ``archive``, and add what was written to ``restored``.
+
+    Only the current user can read new files and folders until their permissions
+    are set.
+    """
+    restored = restored or _Restored()
     try:
         with zipfile.ZipFile(archive) as zf:
             for info in zf.infolist():
@@ -84,30 +129,34 @@ def extract_zip(archive: Path, target: Path, *, dry_run: bool = False) -> dict[s
                 dest = safe_extract_path(target, name)
                 if dry_run:
                     continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                _prepare_folder(dest.parent, target, restored)
                 _remove_empty_folder(dest, name)
                 if dest.is_file():
                     with contextlib.suppress(OSError):
                         dest.chmod(0o600)  # it may be read-only
                 with zf.open(info, "r") as src, open(dest, "wb", opener=_open_private) as out:
                     shutil.copyfileobj(src, out)
-                modes[name] = info.external_attr >> 16
+                restored.modes[name] = info.external_attr >> 16
     except zipfile.BadZipFile as exc:
         raise ArchiveError(f"corrupt zip {archive}: {exc}") from exc
-    return modes
 
 
 def restored_permissions(modes: list[int], *, umask: int, from_windows: bool = False) -> int:
-    """Return the permissions for a restored file, from the first usable mode.
+    """Return the permissions for a file or a folder, from the first usable mode.
 
     Old backups recorded the mode of a symlink instead of the file behind it, so
     there can be more than one. The setuid and setgid bits are left out, because
     a ZIP does not contain the owner. Windows has no permissions for other users.
+    The owner can always open a folder, to reach the restored files in it.
     """
     for mode in modes:
         if stat.S_ISREG(mode):
             permissions = mode & 0o777
-            return permissions & ~umask if from_windows else permissions
+        elif stat.S_ISDIR(mode):
+            permissions = mode & 0o1777 | 0o500
+        else:
+            continue
+        return permissions & ~umask if from_windows else permissions
     return 0o666 & ~umask
 
 
@@ -121,54 +170,102 @@ def _set_details(path: Path, mtime_ns: int | None, permissions: int) -> bool:
         log.debug("cannot set the date of %s", path, exc_info=True)
         worked = False
     try:
-        path.chmod(permissions)
+        if os.name != "nt" or not path.is_dir():
+            path.chmod(permissions)
     except OSError:
         log.debug("cannot set the permissions of %s", path, exc_info=True)
         worked = False
     return worked
 
 
+def _restore_folders(
+    target: Path, restored: _Restored, folders: list[FolderRecord]
+) -> tuple[dict[Path, FolderRecord], list[str]]:
+    """Create the empty folders of the backup, and remove those that it does not have.
+
+    The earlier backups of a chain can have folders that were deleted later. Only
+    folders that this restore created are removed.
+    """
+    records: dict[Path, FolderRecord] = {}
+    failed: list[str] = []
+    for folder in sorted(folders, key=lambda folder: folder.path):
+        path = safe_extract_path(target, folder.path)
+        try:
+            _prepare_folder(path, target, restored)
+        except OSError:
+            log.debug("cannot create the folder %s", path, exc_info=True)
+        if path.is_dir():
+            records[path] = folder
+        else:
+            failed.append(folder.path)
+    if records:
+        for path in sorted(restored.new_folders - records.keys(), reverse=True):
+            with contextlib.suppress(OSError):  # it is not empty
+                path.rmdir()
+    return records, failed
+
+
 def _restore_details(
-    target: Path, modes: dict[str, int], records: dict[str, FileRecord], *, from_windows: bool
+    target: Path,
+    restored: _Restored,
+    files: dict[str, FileRecord],
+    folders: list[FolderRecord],
+    *,
+    from_windows: bool,
 ) -> None:
-    """Set the dates and permissions of the files in ``modes``.
+    """Set the dates and permissions of everything that was restored.
 
     This comes last, because a later backup of the chain may have to replace a
     file that is read-only.
     """
     umask = os.umask(0o077)
     os.umask(umask)
-    failed: list[str] = []
-    for name, mode in modes.items():
-        record = records.get(name)
+    folder_records, failed = _restore_folders(target, restored, folders)
+    for name, mode in restored.modes.items():
+        file = files.get(name)
         permissions = restored_permissions(
-            [record.mode, mode] if record else [mode], umask=umask, from_windows=from_windows
+            [file.mode, mode] if file else [mode], umask=umask, from_windows=from_windows
         )
-        mtime_ns = record.mtime_ns if record else None
+        mtime_ns = file.mtime_ns if file else None
         if not _set_details(safe_extract_path(target, name), mtime_ns, permissions):
             failed.append(name)
+    # A folder comes after its content, which would change its date.
+    for path in sorted(
+        {*restored.new_folders, *restored.opened_folders, *folder_records}, reverse=True
+    ):
+        if not path.is_dir():
+            continue
+        folder = folder_records.get(path)
+        if folder is not None:
+            permissions = restored_permissions(
+                [folder.mode], umask=umask, from_windows=from_windows
+            )
+        else:
+            permissions = restored.opened_folders.get(path, 0o777 & ~umask)
+        if not _set_details(path, folder.mtime_ns if folder else None, permissions):
+            failed.append(str(path.relative_to(target.resolve())))
     if failed:
         log.warning(
-            "could not restore the date or the permissions of %s file(s): %s",
+            "could not restore the date or the permissions of %s file(s) or folder(s): %s",
             len(failed),
             short_list(failed),
         )
 
 
 def _apply_backup(
-    archive: Path, target: Path, manifest: Manifest, modes: dict[str, int], *, dry_run: bool
+    archive: Path, target: Path, manifest: Manifest, restored: _Restored, *, dry_run: bool
 ) -> None:
     """Apply one backup of a chain to the files that the earlier backups restored.
 
     Deletions come first. A deleted file can be in the way of a new folder, and
     after a rename from ``Notes`` to ``notes`` both names are the same file on
-    Windows and macOS. ``modes`` keeps track of the restored files.
+    Windows and macOS.
     """
     apply_deletions(target, manifest.files, dry_run=dry_run)
     for record in manifest.files:
         if record.status == "deleted":
-            modes.pop(record.path, None)
-    modes.update(extract_zip(archive, target, dry_run=dry_run))
+            restored.modes.pop(record.path, None)
+    extract_zip(archive, target, restored, dry_run=dry_run)
 
 
 def restore(
@@ -195,14 +292,16 @@ def restore(
         return manifest
 
     chain = load_parent_chain(backup_id, destination.open_manifest)
-    modes: dict[str, int] = {}
+    restored = _Restored()
+    folders: list[FolderRecord] = []
 
     def restore_details() -> None:
         if not dry_run:
             _restore_details(
                 target,
-                modes,
+                restored,
                 reconstruct_inventory(chain),
+                folders,
                 from_windows=manifest.platform.get("os") == "windows",
             )
 
@@ -212,7 +311,8 @@ def restore(
             if archive is None:
                 raise IncompatibleManifestError(f"zip for {item.backup_id} is missing")
             log.info("OperatingSystemBackup: applying zip %s", archive)
-            _apply_backup(archive, target, item, modes, dry_run=dry_run)
+            _apply_backup(archive, target, item, restored, dry_run=dry_run)
+            folders = read_zip_folders(archive)  # each backup has the full list
         restore_details()
         return manifest
 
@@ -226,7 +326,8 @@ def restore(
                 pack_name = "full.zip" if item.kind == "full" else "delta.zip"
                 local_pack = tmp_path / f"{item.backup_id}-{pack_name}"
                 destination.provider.download(f"{prefix}/{pack_name}", local_pack)
-                _apply_backup(local_pack, target, item, modes, dry_run=dry_run)
+                _apply_backup(local_pack, target, item, restored, dry_run=dry_run)
+                folders = read_zip_folders(local_pack)
         restore_details()
         return manifest
 

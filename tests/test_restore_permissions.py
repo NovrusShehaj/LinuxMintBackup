@@ -198,7 +198,7 @@ def test_problem_with_the_details_is_only_a_warning(zips, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="operatingsystembackup"):
         restored = zips.restore(result)
     assert (restored / "file").read_text(encoding="utf-8") == "file"
-    assert "could not restore the date or the permissions of 1 file(s)" in caplog.text
+    assert "could not restore the date or the permissions of" in caplog.text
 
 
 def test_restored_permissions():

@@ -110,6 +110,24 @@ class UnreadablePath:
     relpath: str
 
 
+@dataclass(frozen=True)
+class FolderRecord:
+    """A folder in a backup, which can also be empty."""
+
+    path: str
+    mode: int
+    mtime_ns: int
+
+    def to_json(self) -> dict[str, Any]:
+        return {"path": self.path, "mode": self.mode, "mtime_ns": self.mtime_ns}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> FolderRecord:
+        return cls(
+            path=str(data["path"]), mode=int(data["mode"]), mtime_ns=int(data["mtime_ns"])
+        )
+
+
 @dataclass
 class MissedFiles:
     """Files that were there for the comparison, but could not be stored later."""
