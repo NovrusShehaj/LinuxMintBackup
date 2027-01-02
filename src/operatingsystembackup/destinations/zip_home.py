@@ -139,48 +139,53 @@ class ZipHomeDestination:
             except OSError:
                 pass
 
+    def _archives(self) -> list[Path]:
+        return sorted(self.directory.glob("*.zip")) if self.directory.is_dir() else []
+
+    def _read_complete(self, archive: Path) -> Manifest | None:
+        """Return the manifest of ``archive``, or ``None`` if it is not a usable backup."""
+        if archive.is_symlink():
+            log.warning("ignoring symlinked ZIP %s: archives must be regular files", archive)
+            return None
+        if not archive.is_file():
+            return None
+        try:
+            manifest = read_zip_manifest(archive)
+        except (IncompatibleManifestError, ArchiveError) as exc:
+            log.warning("ignoring unavailable or invalid ZIP %s: %s", archive, exc)
+            return None
+        return manifest if manifest.state == "complete" else None
+
     def list_history(self) -> list[ManifestSummary]:
         # Only published archives with readable, complete embedded manifests
         # are eligible parents. Sidecars can survive a deleted/corrupt ZIP or
         # be absent after interruption between the archive and sidecar writes;
         # neither situation should create a phantom or missing backup.
-        found: list[ManifestSummary] = []
-        if not self.directory.is_dir():
-            return found
-        known: set[str] = set()
-        for archive in sorted(self.directory.glob("*.zip")):
-            if archive.is_symlink():
-                log.warning("ignoring symlinked ZIP %s: archives must be regular files", archive)
-                continue
-            if not archive.is_file():
-                continue
-            try:
-                manifest = read_zip_manifest(archive)
-            except (IncompatibleManifestError, ArchiveError) as exc:
-                log.warning("ignoring unavailable or invalid ZIP %s: %s", archive, exc)
-                continue
-            if manifest.backup_id in known or manifest.state != "complete":
-                continue
-            known.add(manifest.backup_id)
-            found.append(summarize(manifest, archive))
-        return found
+        found: dict[str, ManifestSummary] = {}
+        for archive in self._archives():
+            manifest = self._read_complete(archive)
+            if manifest is not None:
+                found.setdefault(manifest.backup_id, summarize(manifest, archive))
+        return list(found.values())
 
-    def locate(self, backup_id: str) -> Path | None:
-        for summary in self.list_history():
-            if summary.backup_id == backup_id:
-                path = Path(summary.path)
-                if path.is_file() and not path.is_symlink():
-                    return path
+    def _find(self, backup_id: str) -> tuple[Path, Manifest] | None:
+        # The name of an archive has its id, so the others are only read if it was renamed.
+        for archive in sorted(self._archives(), key=lambda path: backup_id not in path.name):
+            manifest = self._read_complete(archive)
+            if manifest is not None and manifest.backup_id == backup_id:
+                return archive, manifest
         return None
 
+    def locate(self, backup_id: str) -> Path | None:
+        found = self._find(backup_id)
+        return found[0] if found else None
+
     def open_manifest(self, backup_id: str) -> Manifest:
-        located = self.locate(backup_id)
-        if located is None:
+        found = self._find(backup_id)
+        if found is None:
             raise IncompatibleManifestError(f"backup {backup_id} not found in {self.directory}")
-        manifest = read_zip_manifest(located)
-        if manifest.backup_id != backup_id or manifest.state != "complete":
-            raise IncompatibleManifestError(f"ZIP changed while locating backup {backup_id}")
-        manifest.directory = str(located)
+        archive, manifest = found
+        manifest.directory = str(archive)
         return manifest
 
     def delete_backup(self, backup_id: str) -> None:
