@@ -359,7 +359,7 @@ def _describe_target(item: InventoryItem) -> None:
 
     The link itself stays the same when that file changes.
     """
-    item.target = os.path.realpath(item.abs_path)
+    item.target = str(resolve_path(item.abs_path))
     try:
         found = item.abs_path.stat()
     except OSError:

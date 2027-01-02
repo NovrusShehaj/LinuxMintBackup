@@ -224,7 +224,7 @@ GitHub Actions runs pytest on Ubuntu, macOS, and Windows (Python 3.10 and 3.12).
 - Windows incremental without rsync is copy + hardlink
 - Restore is file-level into `--to` (snapshot layout `home/…`, `etc/…`, or `extra/<name>/…` depending on the source path). Sources outside home and `/etc` that have the same name are stored as `extra/<parent>-<id>/<name>/…`, so they cannot overwrite each other
 - Restoring a ZIP or cloud backup sets the permissions and dates of files and folders, but not the owner. Backups from older versions do not contain empty folders or the permissions of folders, so their folders get default permissions. Files belong to the user who runs the restore, so please run it without `sudo` for your own files
-- Restoring a drive backup skips sockets, named pipes and devices with a warning. If a file cannot be read, everything else is restored and the command ends with an error that lists it
+- Restoring a drive backup skips sockets, named pipes and devices with a warning. If a file cannot be read, everything else is restored and the command ends with an error that lists it. The user who makes a drive backup can always read the files and folders in it, even if the permissions of the original do not allow this. Otherwise it would not be possible to restore them
 - No AUR helper inventory
 - Dry-run does not execute rsync (it reports the file diff and planned path)
 

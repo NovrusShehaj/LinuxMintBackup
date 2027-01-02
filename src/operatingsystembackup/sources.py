@@ -165,7 +165,7 @@ def _resolve_folder(path: Path) -> Path:
     A resolved link has the name of its target, and would then replace the
     target in the backup.
     """
-    return path.parent.resolve(strict=False) / path.name
+    return resolve_path(path.parent) / path.name
 
 
 class ExcludeRules:

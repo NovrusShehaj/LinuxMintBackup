@@ -50,3 +50,4 @@ def test_systemd_example_docs_cover_journal_and_config():
     assert "enable-linger" in docs
     assert "pipx install" in docs
     assert "--full" in docs
+    assert "pipx install --force ." in docs  # an update of the clone alone changes nothing

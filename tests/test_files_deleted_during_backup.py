@@ -239,8 +239,9 @@ def test_file_that_comes_back_after_rsync_is_not_listed(source, tmp_path):
     (snapshot / "extra" / "data").mkdir(parents=True)
     (snapshot / "extra" / "data" / "keep.txt").write_text("keep", encoding="utf-8")
     missed = find_missed(items, snapshot)
-    assert [item.relpath for item in missed.gone] == ["extra/data/temp.txt"]
-    assert missed.unreadable == []
+    # It is not deleted either, so the backup keeps the last version if there is one.
+    assert [item.relpath for item in missed.unreadable] == ["extra/data/temp.txt"]
+    assert missed.gone == []
 
 
 def test_lost_source_does_not_look_like_deleted_files(backups, source, tmp_path):

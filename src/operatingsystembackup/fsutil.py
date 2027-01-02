@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 import tempfile
 from pathlib import Path
 
 from operatingsystembackup.errors import DestinationLoopError
+
+log = logging.getLogger("operatingsystembackup")
 
 
 def expand_path(value: Path | str) -> Path:
@@ -15,11 +19,45 @@ def expand_path(value: Path | str) -> Path:
 
 def resolve_path(value: Path | str) -> Path:
     path = expand_path(value)
+    # Before Python 3.13, resolve() fails for some symlinks.
+    for _attempt in range(3):
+        try:
+            try:
+                return path.resolve(strict=False)
+            except RuntimeError:  # it leads back to itself
+                return Path(os.path.realpath(path))
+        except OSError as exc:  # it was replaced just now, or nobody may read it
+            error = exc
+    if path.parent == path:
+        raise error
+    return resolve_path(path.parent) / path.name
+
+
+def allow_reading(path: Path | str) -> None:
+    """Let the current user read ``path``, which is a file or a folder in a snapshot.
+
+    A snapshot also gets the permissions of files and folders that their owner
+    cannot open. Without this, it would not be possible to restore them.
+    """
+    if os.name == "nt" or os.geteuid() == 0:
+        return  # root can read everything
     try:
-        return path.resolve(strict=False)
-    except RuntimeError:
-        # Before Python 3.13, resolve() fails for a symlink that leads back to itself.
-        return Path(os.path.realpath(path))
+        mode = os.lstat(path).st_mode
+        needed = 0o500 if stat.S_ISDIR(mode) else 0o400 if stat.S_ISREG(mode) else 0
+        if mode & needed != needed:
+            os.chmod(path, stat.S_IMODE(mode) | needed)
+    except OSError:
+        log.debug("cannot change the permissions of %s", path, exc_info=True)
+
+
+def allow_reading_all(root: Path) -> None:
+    """Do the same as ``allow_reading`` for a folder and all of its content."""
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+    allow_reading(root)
+    for folder, folders, files in os.walk(root):
+        for name in [*folders, *files]:  # before os.walk opens the folders
+            allow_reading(os.path.join(folder, name))
 
 
 def short_list(entries: list[Path] | list[str], *, shown: int = 8) -> str:

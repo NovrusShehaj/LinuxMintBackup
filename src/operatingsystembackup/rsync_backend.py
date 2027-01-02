@@ -11,7 +11,7 @@ from pathlib import Path
 
 from operatingsystembackup.copy_backend import snapshot_has
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
-from operatingsystembackup.fsutil import resolve_path
+from operatingsystembackup.fsutil import allow_reading_all, resolve_path
 from operatingsystembackup.models import InventoryItem, MissedFiles
 from operatingsystembackup.process import run, which
 from operatingsystembackup.sources import means_gone, note_missed, source_subdirs
@@ -187,8 +187,9 @@ def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
                 missed.unreadable.extend(problem.unreadable)
             continue
         if not note_missed(item, missed):
-            # It came back after rsync had passed it, so the next backup stores it.
-            missed.gone.append(item)
+            # It came back after rsync had passed it, or rsync could not list its folder.
+            # It is not deleted, so the last version is kept until the next backup.
+            missed.unreadable.append(item)
     return missed
 
 
@@ -229,6 +230,8 @@ def sync_sources(
     for source, subdir in zip(sources, source_subdirs(sources, home=home)):
         dest_dir = snapshot / subdir
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if resolve_path(source) in (excluded or []):
+            continue  # the source is a single file, and openrsync would not leave it out
         link = None
         if parent_snapshot is not None:
             candidate = parent_snapshot / subdir
@@ -268,4 +271,5 @@ def sync_sources(
                 run_rsync(cmd, allow_partial=True, stdin=exact)
             else:
                 raise
+        allow_reading_all(dest_dir)
     return commands
