@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from operatingsystembackup.errors import InaccessibleSourceError
 from operatingsystembackup.fsutil import expand_path, is_relative_to, resolve_path
-from operatingsystembackup.models import InventoryItem, MissedFiles, UnreadablePath
+from operatingsystembackup.models import FolderRecord, InventoryItem, MissedFiles, UnreadablePath
 
 log = logging.getLogger("operatingsystembackup")
 
@@ -234,16 +234,29 @@ def walk_inventory(
     home: Path | None = None,
     unreadable: list[UnreadablePath] | None = None,
     mounted: list[Path] | None = None,
+    folders: list[FolderRecord] | None = None,
 ) -> tuple[list[InventoryItem], int]:
     """List the files of all sources, and count what had to be skipped.
 
     Files and folders that cannot be read are added to ``unreadable``. With
     ``mounted``, folders on another file system than their source are added to it
-    and are not listed, because rsync does not enter them.
+    and are not listed, because rsync does not enter them. All folders of the
+    sources are added to ``folders``.
     """
     home = home or Path.home()
     items: list[InventoryItem] = []
     skipped = 0
+
+    def add_folder(path: Path, root: Path, prefix: str) -> None:
+        if folders is None:
+            return
+        try:
+            found = path.stat() if path == root else path.lstat()
+        except OSError:
+            return  # os.walk reports it
+        if stat.S_ISDIR(found.st_mode):
+            relpath = PurePosixPath(archive_relpath(root, path, prefix, home=home))
+            folders.append(FolderRecord(str(relpath), found.st_mode, found.st_mtime_ns))
 
     def skip(path: Path, root: Path, prefix: str, error: OSError) -> None:
         nonlocal skipped
@@ -276,6 +289,7 @@ def walk_inventory(
             device = _device_of(root)
         except OSError:
             device = None  # os.walk reports it
+        add_folder(root, root, prefix)
         for dirpath, dirnames, filenames in os.walk(root, onerror=skip_folder, followlinks=False):
             current = Path(dirpath)
             dirnames[:] = [
@@ -287,6 +301,8 @@ def walk_inventory(
                 elsewhere = [name for name in dirnames if _is_mounted(current / name, device)]
                 mounted.extend(current / name for name in elsewhere)
                 dirnames[:] = [name for name in dirnames if name not in elsewhere]
+            for name in dirnames:
+                add_folder(current / name, root, prefix)
             for name in filenames:
                 path = current / name
                 if is_excluded(path, excludes, dest=dest):
