@@ -1,4 +1,4 @@
-"""One broken symlink must not stop a whole ZIP or cloud backup."""
+"""Symlinks in ZIP and cloud backups: broken links are skipped, and content is kept current."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from operatingsystembackup import incremental
 from operatingsystembackup.backup_engine import run_backup
 from operatingsystembackup.destinations.cloud import CloudDestination, MemoryCloudProvider
+from operatingsystembackup.destinations import zip_home
 from operatingsystembackup.destinations.zip_home import ZipHomeDestination, can_pack
-from operatingsystembackup.models import BackupRequest
+from operatingsystembackup.models import BackupRequest, FileRecord
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
 
@@ -154,3 +156,84 @@ def test_disabled_systemd_unit_is_still_stored(backups, source):
         "file.txt": "content",
         "masked.service": "",
     }
+    assert backups.run().counts["changed"] == 0
+
+
+STAMP = 1_700_000_000
+
+
+def _write(path: Path, text: str, stamp: int = STAMP) -> None:
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, (stamp, stamp))
+
+
+@pytest.fixture
+def linked(source, tmp_path) -> Path:
+    """Add a link that leads to ``real.txt`` through another link."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _write(outside / "real.txt", "text 1")
+    _write(outside / "twin.txt", "text 2")
+    _symlink(outside / "current.txt", "real.txt")
+    _symlink(source / "link.txt", outside / "current.txt")
+    return outside
+
+
+def _edit(outside: Path) -> str:
+    _write(outside / "real.txt", "a longer text", STAMP + 60)
+    return "a longer text"
+
+
+def _replace_with_an_older_file(outside: Path) -> str:
+    _write(outside / "real.txt", "text 0", STAMP - 60)
+    return "text 0"
+
+
+def _point_to_another_file(outside: Path) -> str:
+    # Both files have the same size and time, so only the path tells them apart.
+    (outside / "current.txt").unlink()
+    _symlink(outside / "current.txt", "twin.txt")
+    return "text 2"
+
+
+@pytest.mark.parametrize(
+    "change", [_edit, _replace_with_an_older_file, _point_to_another_file]
+)
+def test_changed_content_behind_a_link_is_stored_again(backups, linked, change):
+    first = backups.run()
+    assert backups.restored(first.backup_id)["link.txt"] == "text 1"
+    expected = change(linked)
+    second = backups.run()
+    assert second.kind == "incremental"
+    assert second.counts["changed"] == 1
+    assert backups.restored(second.backup_id)["link.txt"] == expected
+    assert backups.restored(first.backup_id)["link.txt"] == "text 1"
+
+
+def test_unchanged_link_is_not_read_again(backups, linked, monkeypatch):
+    backups.run()
+    opened: list[str] = []
+    monkeypatch.setattr(incremental, "hash_file", lambda path: opened.append(path.name))
+    result = backups.run()
+    assert opened == []
+    assert result.counts["unchanged"] == 2
+
+
+def test_outdated_content_in_an_old_backup_is_replaced(backups, linked, monkeypatch):
+    with monkeypatch.context() as patch:
+        # Before the fix, a backup only recorded the link and not its target.
+        patch.setattr(zip_home, "_describe_target", lambda item: None)
+        backups.run()
+        expected = _edit(linked)
+        old = backups.run()
+        assert backups.restored(old.backup_id)["link.txt"] == "text 1"
+    new = backups.run()
+    assert new.kind == "incremental"
+    assert backups.restored(new.backup_id)["link.txt"] == expected
+    assert backups.run().counts["changed"] == 0
+
+
+def test_record_keeps_the_target_of_a_link():
+    record = FileRecord(path="a", size=1, mtime_ns=2, mode=3, target="/other/file")
+    assert FileRecord.from_json(record.to_json()) == record
+    assert "target" not in FileRecord(path="a", size=1, mtime_ns=2, mode=3).to_json()

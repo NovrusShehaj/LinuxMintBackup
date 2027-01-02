@@ -313,8 +313,29 @@ def split_packable(
     packable: list[InventoryItem] = []
     skipped: list[InventoryItem] = []
     for item in items:
-        (packable if can_pack(item.abs_path) else skipped).append(item)
+        if not can_pack(item.abs_path):
+            skipped.append(item)
+            continue
+        if item.is_symlink:
+            _describe_target(item)
+        packable.append(item)
     return packable, skipped
+
+
+def _describe_target(item: InventoryItem) -> None:
+    """Describe the file behind a symlink, because a ZIP stores its content.
+
+    The link itself stays the same when that file changes.
+    """
+    item.target = os.path.realpath(item.abs_path)
+    try:
+        found = item.abs_path.stat()
+    except OSError:
+        return  # the comparison reports it as unreadable
+    if stat.S_ISREG(found.st_mode):
+        item.size = int(found.st_size)
+        item.mtime_ns = int(found.st_mtime_ns)
+        item.mode = int(found.st_mode)
 
 
 def pack_zip(
