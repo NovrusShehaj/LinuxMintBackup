@@ -6,11 +6,8 @@ import logging
 import os
 import re
 import stat
-import tempfile
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 from operatingsystembackup.copy_backend import snapshot_has
 from operatingsystembackup.errors import OSBackupError, PartialBackupError
@@ -132,10 +129,12 @@ def build_command(
     return cmd
 
 
-def run_rsync(cmd: list[str], *, allow_partial: bool = True) -> None:
+def run_rsync(
+    cmd: list[str], *, allow_partial: bool = True, stdin: bytes | None = None
+) -> None:
     log.info("OperatingSystemBackup: running %s", cmd[0])
     log.info("%s", " ".join(cmd))
-    result = run(cmd)
+    result = run(cmd, stdin=stdin)
     if result.returncode == 0:
         return
     stderr = (result.stderr or result.stdout or "").strip()
@@ -193,11 +192,10 @@ def find_missed(items: list[InventoryItem], snapshot: Path) -> MissedFiles:
     return missed
 
 
-@contextmanager
-def exact_excludes(excluded: list[Path], source: Path) -> Iterator[list[str]]:
-    """Give the arguments that make rsync leave out exactly the ``excluded`` paths of ``source``."""
+def exact_excludes(excluded: list[Path], source: Path) -> bytes:
+    """Return the patterns that make rsync leave out exactly the ``excluded`` paths of ``source``."""
     root = resolve_path(source)
-    patterns = []
+    patterns: list[bytes] = []
     for path in dict.fromkeys(excluded):
         if path.is_relative_to(root):
             pattern = "/" + path.relative_to(root).as_posix()
@@ -205,16 +203,7 @@ def exact_excludes(excluded: list[Path], source: Path) -> Iterator[list[str]]:
                 # Without a wildcard, rsync reads a backslash as part of the name.
                 pattern = re.sub(r"([\\*?\[])", r"\\\1", pattern)
             patterns.append(os.fsencode(pattern) + b"\0")
-    if not patterns:
-        yield []
-        return
-    # There can be too many paths for a command line.
-    with tempfile.NamedTemporaryFile(prefix="osbackup-excludes-", delete=False) as handle:
-        handle.writelines(patterns)
-    try:
-        yield ["--from0", f"--exclude-from={handle.name}"]
-    finally:
-        os.unlink(handle.name)
+    return b"".join(patterns)
 
 
 def sync_sources(
@@ -245,36 +234,38 @@ def sync_sources(
             candidate = parent_snapshot / subdir
             if candidate.is_dir() and caps.link_dest:
                 link = candidate
-        with exact_excludes(excluded or [], source) as exact:
-            cmd = build_command(
-                source,
-                dest_dir,
-                excludes,
-                link_dest=link,
-                dry_run=dry_run,
-                caps=caps,
-                extra_args=exact,
-            )
-            commands.append(cmd)
-            if dry_run:
-                log.info("would run: %s", " ".join(cmd))
-                continue
-            try:
-                run_rsync(cmd, allow_partial=True)
-            except OSBackupError:
-                if used_xattrs and "-X" in cmd:
-                    log.warning("rsync -X failed; retrying without xattrs")
-                    caps_no_x = RsyncCapabilities(**{**caps.__dict__, "xattrs": False})
-                    cmd = build_command(
-                        source,
-                        dest_dir,
-                        excludes,
-                        link_dest=link,
-                        dry_run=dry_run,
-                        caps=caps_no_x,
-                        extra_args=exact,
-                    )
-                    run_rsync(cmd, allow_partial=True)
-                else:
-                    raise
+        # There can be too many paths for a command line, so rsync reads them from stdin.
+        exact = exact_excludes(excluded or [], source) or None
+        exact_args = ["--from0", "--exclude-from=-"] if exact else []
+        cmd = build_command(
+            source,
+            dest_dir,
+            excludes,
+            link_dest=link,
+            dry_run=dry_run,
+            caps=caps,
+            extra_args=exact_args,
+        )
+        commands.append(cmd)
+        if dry_run:
+            log.info("would run: %s", " ".join(cmd))
+            continue
+        try:
+            run_rsync(cmd, allow_partial=True, stdin=exact)
+        except OSBackupError:
+            if used_xattrs and "-X" in cmd:
+                log.warning("rsync -X failed; retrying without xattrs")
+                caps_no_x = RsyncCapabilities(**{**caps.__dict__, "xattrs": False})
+                cmd = build_command(
+                    source,
+                    dest_dir,
+                    excludes,
+                    link_dest=link,
+                    dry_run=dry_run,
+                    caps=caps_no_x,
+                    extra_args=exact_args,
+                )
+                run_rsync(cmd, allow_partial=True, stdin=exact)
+            else:
+                raise
     return commands

@@ -5,19 +5,21 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
-from operatingsystembackup import backup_engine
+from operatingsystembackup import backup_engine, rsync_backend
 from operatingsystembackup.backup_engine import run_backup
 from operatingsystembackup.destinations.local import LocalDriveDestination
 from operatingsystembackup.destinations.zip_home import ZipHomeDestination
+from operatingsystembackup.errors import OSBackupError
 from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
 from operatingsystembackup.models import BackupRequest
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
-from operatingsystembackup.rsync_backend import probe, sync_sources
+from operatingsystembackup.rsync_backend import RsyncCapabilities, probe, sync_sources
 from operatingsystembackup.sources import expand_excludes, walk_inventory
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows does not allow these names")
@@ -159,12 +161,47 @@ def test_only_the_exact_path_is_left_out(rsync, tmp_path, name, similar):
     assert files == {similar, f"below/{similar}"}
 
 
-def test_temporary_list_is_deleted(rsync, tmp_path, monkeypatch):
-    folder = tmp_path / "temporary"
-    folder.mkdir()
-    monkeypatch.setattr("tempfile.tempdir", str(folder))
-    assert rsync.left_out("~/Downloads") == {"Downloads/big"}
-    assert list(folder.iterdir()) == []
+def test_backup_has_no_files_of_its_own(rsync, monkeypatch):
+    """The folder for temporary files can be a part of the source."""
+    temporary = rsync.home / "tmp"
+    temporary.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temporary))
+    result = rsync.run("~/Downloads")
+    stored = result.destination / "home"
+    files = {path.relative_to(stored).as_posix() for path in stored.rglob("*") if path.is_file()}
+    assert files == FILES - {"Downloads/big"}
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="rsync is only used on Linux and macOS")
+def test_list_is_used_again_without_extended_attributes(tmp_path, monkeypatch):
+    """rsync runs a second time if it cannot store extended attributes."""
+    calls: list[tuple[bool, bytes | None]] = []
+
+    def run_rsync(cmd, *, allow_partial=True, stdin=None):
+        calls.append(("-X" in cmd and "--exclude-from=-" in cmd, stdin))
+        if "-X" in cmd:
+            raise OSBackupError("no extended attributes")
+        assert "--exclude-from=-" in cmd
+
+    monkeypatch.setattr(rsync_backend, "run_rsync", run_rsync)
+    caps = RsyncCapabilities(available=True, binary="rsync", xattrs=True)
+    sync_sources([tmp_path], tmp_path / "snapshot", [], caps=caps, excluded=[tmp_path / "a"])
+    assert calls == [(True, b"/a\0"), (False, b"/a\0")]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS only allows UTF-8 names")
+def test_name_that_is_not_text_is_left_out(rsync, tmp_path):
+    source = tmp_path / "data"
+    for name in (b"old-\xe9", b"old-\xe8"):
+        folder = source / os.fsdecode(name)
+        folder.mkdir(parents=True)
+        (folder / "file").write_text("x", encoding="utf-8")
+    sync_sources(
+        [source], tmp_path / "snapshot", [], excluded=[source / os.fsdecode(b"old-\xe9")]
+    )
+    stored = os.listdir(os.fsencode(tmp_path / "snapshot" / "extra" / "data"))
+    assert stored == [b"old-\xe8"]
 
 
 def test_rsync_only_gets_the_paths_that_it_needs(rsync):
