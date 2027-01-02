@@ -23,7 +23,13 @@ from operatingsystembackup.fsutil import (
     same_mount,
     short_list,
 )
-from operatingsystembackup.manifest import load_manifest, looks_like_legacy_stamp, summarize
+from operatingsystembackup.incremental import load_parent_chain, reconstruct_inventory
+from operatingsystembackup.manifest import (
+    load_manifest,
+    looks_like_legacy_stamp,
+    make_independent,
+    summarize,
+)
 from operatingsystembackup.models import Manifest, ManifestSummary, StagingLocation, ValidationReport
 
 log = logging.getLogger("operatingsystembackup")
@@ -296,13 +302,11 @@ class LocalDriveDestination:
         return found
 
     def locate(self, backup_id: str) -> Path | None:
-        if not self.container.is_dir():
-            return None
-        for child in self.container.iterdir():
-            if not is_snapshot_directory(child):
-                continue
+        snapshots = self._snapshots()
+        for child in snapshots:
             if child.name == backup_id or child.name.endswith(f"-{backup_id}"):
                 return child
+        for child in snapshots:
             manifest_path = child / "manifest.json"
             if manifest_path.is_file():
                 try:
@@ -317,6 +321,22 @@ class LocalDriveDestination:
         if located is None:
             raise IncompatibleManifestError(f"backup {backup_id} not found under {self.container}")
         return load_manifest(located / "manifest.json")
+
+    def prepare_deletion(self, doomed: set[str]) -> None:
+        """Make the backups that stay independent of the ``doomed`` ones.
+
+        A snapshot has all of its files, and only its list needs the earlier backups.
+        """
+        for summary in self.list_history():
+            if summary.backup_id in doomed or summary.parent_id not in doomed:
+                continue
+            try:
+                chain = load_parent_chain(summary.backup_id, self.open_manifest)
+            except IncompatibleManifestError as exc:
+                log.debug("the list of %s was not complete before: %s", summary.backup_id, exc)
+                continue
+            files = list(reconstruct_inventory(chain).values())
+            make_independent(chain, files, Path(summary.path))
 
     def delete_backup(self, backup_id: str) -> None:
         located = self.locate(backup_id)

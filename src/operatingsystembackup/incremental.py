@@ -296,51 +296,57 @@ def apply_retention(
     max_backups: int = 14,
     max_days: int | None = None,
     now: datetime | None = None,
+    independent: bool = False,
 ) -> list[list[ManifestSummary]]:
-    """Return oldest complete chains that should be deleted.
+    """Return the old backups that should be deleted, grouped by their chain.
 
-    v1 deletes whole chains (a full backup plus incrementals that need it), never a
-    middle incremental, and never the last remaining chain.
+    The newest ``max_backups`` backups always stay, unless they are older than
+    ``max_days``. A ZIP needs all earlier backups of its chain, so a chain is only
+    deleted as a whole, which can keep more backups. The snapshots on a drive are
+    ``independent``, so each of them can be deleted on its own. The newest backup
+    and its chain are never deleted.
     """
     complete = complete_backups(history)
-    if not complete:
-        return []
     by_id = {item.backup_id: item for item in complete}
+    roots = {backup_id: chain_root_id(backup_id, by_id) for backup_id in by_id}
     grouped: dict[str, list[ManifestSummary]] = defaultdict(list)
     for item in complete:
-        grouped[chain_root_id(item.backup_id, by_id)].append(item)
+        grouped[item.backup_id if independent else roots[item.backup_id]].append(item)
+    units = sorted(
+        grouped.values(),
+        key=lambda members: max((member.timestamp, member.backup_id) for member in members),
+    )
 
-    chains: list[tuple[str, str, list[ManifestSummary]]] = []
-    for root_id, members in grouped.items():
-        latest = max(member.timestamp for member in members)
-        chains.append((latest, root_id, members))
-    chains.sort(key=lambda row: (row[0], row[1]))
-
-    doomed_roots: set[str] = set()
+    cutoff = ""
     if max_days is not None and max_days > 0:
-        moment = now or utc_now()
-        cutoff = (moment - timedelta(days=max_days)).isoformat()
-        for latest, root_id, _members in chains:
-            remaining_roots = [row[1] for row in chains if row[1] not in doomed_roots]
-            if latest < cutoff and len(remaining_roots) > 1:
-                doomed_roots.add(root_id)
+        cutoff = ((now or utc_now()) - timedelta(days=max_days)).isoformat()
+    kept = len(complete)
+    doomed: dict[str, list[ManifestSummary]] = defaultdict(list)
+    for members in units[:-1]:
+        too_old = max(member.timestamp for member in members) < cutoff
+        if not too_old and kept - len(members) < max_backups:
+            break
+        kept -= len(members)
+        for member in members:
+            doomed[roots[member.backup_id]].append(member)
 
-    def kept_total() -> int:
-        return sum(len(members) for latest, root_id, members in chains if root_id not in doomed_roots)
-
-    def kept_chain_count() -> int:
-        return sum(1 for _latest, root_id, _members in chains if root_id not in doomed_roots)
-
-    while max_backups > 0 and kept_total() > max_backups and kept_chain_count() > 1:
-        for _latest, root_id, _members in chains:
-            if root_id not in doomed_roots:
-                doomed_roots.add(root_id)
-                break
-
-    to_delete = [members for _latest, root_id, members in chains if root_id in doomed_roots]
-    if to_delete:
-        log.info("retention will delete %s backup chain(s)", len(to_delete))
-    return to_delete
+    if doomed:
+        log.info(
+            "old backups to delete: %s, backups to keep: %s (the limit is %s)",
+            len(complete) - kept,
+            kept,
+            max_backups,
+        )
+    if units and len(units[-1]) > max_backups:
+        log.info(
+            "%s backups are kept, which is more than the limit of %s, because the newest one "
+            "needs the others. You can start again with --full. The old ones are then deleted "
+            "as soon as there are %s newer backups",
+            kept,
+            max_backups,
+            max_backups,
+        )
+    return list(doomed.values())
 
 
 def unique_zip_path(directory: Path, stem: str) -> Path:

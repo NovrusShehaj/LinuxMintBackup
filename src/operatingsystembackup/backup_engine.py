@@ -32,13 +32,14 @@ from operatingsystembackup.incremental import (
     stamp_prefix,
     utc_now,
 )
-from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest
+from operatingsystembackup.manifest import SCHEMA_VERSION, dump_manifest, summarize
 from operatingsystembackup.models import (
     BackupRequest,
     BackupResult,
     FolderRecord,
     InventoryItem,
     Manifest,
+    ManifestSummary,
     MissedFiles,
     PackageInventory,
     UnreadablePath,
@@ -309,6 +310,18 @@ def run_backup(
         files=records_for_manifest(diff, kind=kind),
     )
 
+    def old_backups(history: list[ManifestSummary]) -> list[list[ManifestSummary]]:
+        inc = cfg.get("incremental") or {}
+        doomed = apply_retention(
+            history,
+            max_backups=int(inc.get("retention_max_backups") or 14),
+            max_days=inc.get("retention_max_days"),
+            now=moment,
+            independent=is_drive,
+        )
+        # The new backup looks old if the clock was set back.
+        return [[item for item in chain if item.backup_id != backup_id] for chain in doomed]
+
     if request.dry_run:
         planned = None
         if request.destination_type == "zip-home":
@@ -325,6 +338,7 @@ def run_backup(
             diff.counts["unchanged"],
             planned,
         )
+        old_backups([*history, summarize(manifest, planned or Path())])  # only shows a message
         if use_rsync:
             parent_snap = dest.locate(parent.backup_id) if parent else None
             for source, subdir in zip(sources, source_subdirs(sources)):
@@ -458,21 +472,15 @@ def run_backup(
         diff.counts["unchanged"],
     )
 
-    inc = cfg.get("incremental") or {}
     try:
-        doomed = apply_retention(
-            dest.list_history(),
-            max_backups=int(inc.get("retention_max_backups") or 14),
-            max_days=inc.get("retention_max_days"),
-            now=moment,
-        )
+        doomed = old_backups(dest.list_history())
+        if doomed and is_drive:
+            dest.prepare_deletion({item.backup_id for chain in doomed for item in chain})
     except (OSError, ArchiveError, OSBackupError) as exc:
         log.warning("retention skipped: %s", exc)
         doomed = []
     for chain in doomed:
         for summary in children_first(chain):
-            if summary.backup_id == backup_id:
-                continue
             try:
                 dest.delete_backup(summary.backup_id)
             except (OSError, ArchiveError, OSBackupError) as exc:
