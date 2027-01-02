@@ -1,0 +1,13 @@
+[Unit]
+Description=Scheduled OperatingSystemBackup (daily)
+Documentation=https://github.com/NovrusShehaj/LinuxMintBackup
+
+[Timer]
+Unit=osbackup.service
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

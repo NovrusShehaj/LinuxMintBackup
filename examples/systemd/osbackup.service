@@ -1,0 +1,30 @@
+[Unit]
+Description=OperatingSystemBackup incremental file backup
+Documentation=https://github.com/NovrusShehaj/LinuxMintBackup
+# If the destination is on another drive, please uncomment this line and use its mount point.
+# Without it, a backup can go to the empty folder while the drive is not connected.
+# AssertPathIsMountPoint=/mnt/backup
+
+[Service]
+Type=oneshot
+# A oneshot service has no time limit by default. The first backup can take many hours.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+WorkingDirectory=%h
+
+# systemd user PATH does not include pipx / ~/.local/bin by default.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+
+# --config is a parent argparse flag and must come before the backup subcommand.
+# --yes skips the TTY confirmation prompt (there is no TTY here anyway).
+# Adjust ExecStart if osbackup is not in ~/.local/bin:
+#   /usr/bin/osbackup
+#   %h/venvs/osbackup/bin/osbackup
+ExecStart=%h/.local/bin/osbackup --config %E/operatingsystembackup/config.json backup --yes
+
+# CLI logs go to stderr; systemd captures them in the user journal.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=osbackup
