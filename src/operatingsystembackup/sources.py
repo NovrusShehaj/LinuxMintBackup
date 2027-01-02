@@ -233,10 +233,13 @@ def walk_inventory(
     dest: Path | None = None,
     home: Path | None = None,
     unreadable: list[UnreadablePath] | None = None,
+    mounted: list[Path] | None = None,
 ) -> tuple[list[InventoryItem], int]:
     """List the files of all sources, and count what had to be skipped.
 
-    Files and folders that cannot be read are added to ``unreadable``.
+    Files and folders that cannot be read are added to ``unreadable``. With
+    ``mounted``, folders on another file system than their source are added to it
+    and are not listed, because rsync does not enter them.
     """
     home = home or Path.home()
     items: list[InventoryItem] = []
@@ -269,6 +272,10 @@ def walk_inventory(
             # os.walk ignores folders that it cannot open, unless it gets a handler.
             skip(Path(error.filename or root), root, prefix, error)
 
+        try:
+            device = _device_of(root)
+        except OSError:
+            device = None  # os.walk reports it
         for dirpath, dirnames, filenames in os.walk(root, onerror=skip_folder, followlinks=False):
             current = Path(dirpath)
             dirnames[:] = [
@@ -276,6 +283,10 @@ def walk_inventory(
                 for name in dirnames
                 if not is_excluded(current / name, excludes, dest=dest)
             ]
+            if mounted is not None and device is not None:
+                elsewhere = [name for name in dirnames if _is_mounted(current / name, device)]
+                mounted.extend(current / name for name in elsewhere)
+                dirnames[:] = [name for name in dirnames if name not in elsewhere]
             for name in filenames:
                 path = current / name
                 if is_excluded(path, excludes, dest=dest):
@@ -329,6 +340,14 @@ def _device_of(folder: Path) -> int | None:
         return os.stat(os.path.join(folder, os.curdir)).st_dev
     except (FileNotFoundError, NotADirectoryError):
         return None
+
+
+def _is_mounted(folder: Path, device: int) -> bool:
+    """Return whether ``folder`` is on another file system than ``device``."""
+    try:
+        return folder.lstat().st_dev != device
+    except OSError:
+        return False  # os.walk reports it
 
 
 def source_devices(sources: list[Path]) -> dict[Path, int | None]:

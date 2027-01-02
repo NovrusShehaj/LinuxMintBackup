@@ -18,7 +18,7 @@ from operatingsystembackup.errors import (
     InsufficientSpaceError,
     OSBackupError,
 )
-from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, short_list
+from operatingsystembackup.fsutil import free_bytes, refuse_destination_loop, resolve_path, short_list
 from operatingsystembackup.incremental import (
     apply_retention,
     diff_against_parent,
@@ -162,21 +162,36 @@ def run_backup(
     report.raise_if_failed()
 
     devices = source_devices(sources)
+    is_drive = request.destination_type in {"internal", "external"}
+    use_rsync = is_drive and _use_rsync(adapter)
     unreadable: list[UnreadablePath] = []
+    mounted: list[Path] | None = [] if use_rsync and probe().one_file_system else None
     items, walk_skipped = walk_inventory(
         sources,
         excludes,
         dest=dest_path if dest_path is not None else getattr(dest, "directory", None),
         unreadable=unreadable,
+        mounted=mounted,
     )
     file_warnings: list[str] = []
-    is_drive = request.destination_type in {"internal", "external"}
+    if mounted:
+        own_sources = {resolve_path(source) for source in sources}
+        mounted = [folder for folder in mounted if resolve_path(folder) not in own_sources]
+    if mounted:
+        walk_skipped += len(mounted)
+        file_warnings.append(
+            _warn_about_paths(
+                f"skipped {len(mounted)} folder(s) on another drive or file system. "
+                "To back them up, add each one as its own source",
+                mounted,
+            )
+        )
     # Leave out what the destination cannot store, so that the manifest is correct.
     unstorable: list[InventoryItem] = []
     if not is_drive:
         items, unstorable = split_packable(items)
         reason = "broken symlink(s) or special file(s) that a ZIP cannot store"
-    elif not _use_rsync(adapter):
+    elif not use_rsync:
         unstorable = [item for item in items if item.is_special]
         items = [item for item in items if not item.is_special]
         reason = "socket(s) or other special file(s) that cannot be copied"
@@ -298,7 +313,7 @@ def run_backup(
             diff.counts["unchanged"],
             planned,
         )
-        if _use_rsync(adapter) and request.destination_type in {"internal", "external"}:
+        if use_rsync:
             parent_snap = dest.locate(parent.backup_id) if parent else None
             for source, subdir in zip(sources, source_subdirs(sources)):
                 dest_dir = (planned or Path(".")) / subdir
@@ -336,7 +351,7 @@ def run_backup(
     try:
         if request.destination_type in {"internal", "external"}:
             parent_snap = dest.locate(parent.backup_id) if parent else None
-            if _use_rsync(adapter):
+            if use_rsync:
                 try:
                     sync_sources(
                         sources,
@@ -345,7 +360,7 @@ def run_backup(
                         parent_snapshot=parent_snap,
                         dry_run=False,
                     )
-                    missed = find_missed(items, staging.path, set(devices.values()))
+                    missed = find_missed(items, staging.path)
                 except OSBackupError as exc:
                     log.warning("rsync failed (%s); falling back to copy backend", exc)
                     missed = copy_materialize(

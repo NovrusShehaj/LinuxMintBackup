@@ -23,7 +23,7 @@ from operatingsystembackup.models import BackupRequest, FileRecord
 from operatingsystembackup.platforms.macos import MacOSAdapter
 from operatingsystembackup.restore import restore
 from operatingsystembackup.rsync_backend import find_missed, probe
-from operatingsystembackup.sources import source_devices, walk_inventory
+from operatingsystembackup.sources import walk_inventory
 
 
 class Backups:
@@ -179,15 +179,14 @@ def test_old_version_in_an_rsync_snapshot_is_recognized(source, tmp_path):
     items, _skipped = walk_inventory([source], [])
     snapshot = tmp_path / "snapshot"
     shutil.copytree(source, snapshot / "extra" / "data")
-    devices = set(source_devices([source]).values())
     for item in items:
         item.status = "changed"
-    assert find_missed(items, snapshot, devices).unreadable == []
+    assert find_missed(items, snapshot).unreadable == []
     # The rsync of macOS starts with a copy of the last version, and keeps it on an error.
     (snapshot / "extra" / "data" / "temp.txt").write_text("the last version", encoding="utf-8")
-    assert find_missed(items, snapshot, devices).unreadable == []
+    assert find_missed(items, snapshot).unreadable == []
     (source / "temp.txt").chmod(0)
-    missed = find_missed(items, snapshot, devices)
+    missed = find_missed(items, snapshot)
     assert [item.relpath for item in missed.unreadable] == ["extra/data/temp.txt"]
 
 
@@ -239,7 +238,7 @@ def test_file_that_comes_back_after_rsync_is_not_listed(source, tmp_path):
     snapshot = tmp_path / "snapshot"
     (snapshot / "extra" / "data").mkdir(parents=True)
     (snapshot / "extra" / "data" / "keep.txt").write_text("keep", encoding="utf-8")
-    missed = find_missed(items, snapshot, set(source_devices([source]).values()))
+    missed = find_missed(items, snapshot)
     assert [item.relpath for item in missed.gone] == ["extra/data/temp.txt"]
     assert missed.unreadable == []
 
