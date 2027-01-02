@@ -199,8 +199,7 @@ def exact_excludes(excluded: list[Path], source: Path) -> bytes:
     patterns: list[bytes] = []
     for path in dict.fromkeys(excluded):
         if path.is_relative_to(root):
-            # A source can also be a single file.
-            pattern = "/" + (root.name if path == root else path.relative_to(root).as_posix())
+            pattern = "/" + path.relative_to(root).as_posix()
             if any(ch in pattern for ch in "*?["):
                 # Without a wildcard, rsync reads a backslash as part of the name.
                 pattern = re.sub(r"([\\*?\[])", r"\\\1", pattern)
@@ -231,6 +230,8 @@ def sync_sources(
     for source, subdir in zip(sources, source_subdirs(sources, home=home)):
         dest_dir = snapshot / subdir
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if resolve_path(source) in (excluded or []):
+            continue  # the source is a single file, and openrsync would not leave it out
         link = None
         if parent_snapshot is not None:
             candidate = parent_snapshot / subdir
